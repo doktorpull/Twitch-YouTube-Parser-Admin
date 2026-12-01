@@ -1,0 +1,6 @@
+{
+  "name": "Twitch → YouTube Parser Admin",
+  "description": "Автономный сервис отслеживания каналов Twitch, скачивания VOD через yt-dlp/FFmpeg, AI-обработки и публикации на YouTube с веб-админкой (/twitch/) и экспортом Docker Compose.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

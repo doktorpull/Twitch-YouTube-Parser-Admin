@@ -1,0 +1,501 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Container,
+  Film,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  Radio,
+  RefreshCw,
+  Settings as SettingsIcon,
+  UploadCloud,
+  X,
+} from 'lucide-react';
+import { AuthGate } from './components/AuthGate.tsx';
+import { ChannelsView } from './components/ChannelsView.tsx';
+import { DockerBundleView } from './components/DockerBundleView.tsx';
+import { OverviewView } from './components/OverviewView.tsx';
+import { SettingsView } from './components/SettingsView.tsx';
+import { UploadsView } from './components/UploadsView.tsx';
+import { VideosView } from './components/VideosView.tsx';
+import { api, setAuthToken } from './lib/api.ts';
+import type {
+  AppSettings,
+  AuthStatus,
+  Channel,
+  DashboardSummary,
+  DockerBundleFile,
+  UploadJob,
+  Video,
+  VideoStatus,
+} from './types.ts';
+
+type RouteKey = 'overview' | 'channels' | 'videos' | 'uploads' | 'settings' | 'docker';
+
+const ROUTE_PATHS: Record<RouteKey, string> = {
+  overview: '/twitch/',
+  channels: '/twitch/channels',
+  videos: '/twitch/videos',
+  uploads: '/twitch/uploads',
+  settings: '/twitch/settings',
+  docker: '/twitch/docker',
+};
+
+const ROUTE_TITLES: Record<RouteKey, string> = {
+  overview: 'Обзор системы',
+  channels: 'Каналы Twitch',
+  videos: 'Видео и статусы',
+  uploads: 'Загрузки YouTube',
+  settings: 'Настройки',
+  docker: 'Пакет Docker Compose',
+};
+
+function parseRouteFromPath(pathname: string): RouteKey {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === '/twitch/channels') return 'channels';
+  if (clean === '/twitch/videos') return 'videos';
+  if (clean === '/twitch/uploads') return 'uploads';
+  if (clean === '/twitch/settings') return 'settings';
+  if (clean === '/twitch/docker') return 'docker';
+  return 'overview';
+}
+
+const DEFAULT_SETTINGS_STATE: AppSettings = {
+  ai_clipping_enabled: false,
+  poll_interval_default: 15,
+  max_uploads_per_day: 6,
+  youtube_default_privacy: 'unlisted',
+  retention_days: 20,
+  storage_backend: 'local',
+  s3_bucket: '',
+  s3_endpoint: '',
+  youtube_channel_name: 'Игровой Компас — VOD Архив',
+  youtube_oauth_connected: false,
+  youtube_daily_quota_limit: 10000,
+};
+
+export default function App() {
+  const [route, setRoute] = useState<RouteKey>(() => parseRouteFromPath(window.location.pathname));
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+
+  const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [videos, setVideos] = useState<Video[]>([]);
+  const [uploads, setUploads] = useState<UploadJob[]>([]);
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS_STATE);
+  const [dockerFiles, setDockerFiles] = useState<DockerBundleFile[]>([]);
+
+  const [loadingData, setLoadingData] = useState(false);
+  const [cleanupBusy, setCleanupBusy] = useState(false);
+  const [videoStatusFilter, setVideoStatusFilter] = useState<VideoStatus | 'all'>('all');
+  const [notice, setNotice] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
+
+  const showNotice = useCallback((type: 'info' | 'error', text: string) => {
+    setNotice({ type, text });
+    setTimeout(() => {
+      setNotice((prev) => (prev?.text === text ? null : prev));
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    if (window.location.pathname === '/' || window.location.pathname === '/twitch') {
+      window.history.replaceState({}, '', '/twitch/');
+    }
+    const onPopState = () => {
+      setRoute(parseRouteFromPath(window.location.pathname));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigate = useCallback((nextRoute: RouteKey) => {
+    setRoute(nextRoute);
+    setMobileMenuOpen(false);
+    const targetPath = ROUTE_PATHS[nextRoute];
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, '', targetPath);
+    }
+  }, []);
+
+  const loadAllData = useCallback(async () => {
+    setLoadingData(true);
+    try {
+      const [dashRes, chRes, vidRes, upRes, setRes, docRes] = await Promise.all([
+        api.getDashboard(),
+        api.listChannels(),
+        api.listVideos(),
+        api.listUploads(),
+        api.getSettings(),
+        api.getDockerFiles(),
+      ]);
+      setSummary(dashRes);
+      setChannels(chRes);
+      setVideos(vidRes);
+      setUploads(upRes);
+      setSettings(setRes);
+      setDockerFiles(docRes);
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'Ошибка загрузки данных.');
+    } finally {
+      setLoadingData(false);
+    }
+  }, [showNotice]);
+
+  useEffect(() => {
+    api
+      .getAuthStatus()
+      .then((status) => {
+        setAuthStatus(status);
+        setAuthChecked(true);
+        if (status.authenticated) {
+          loadAllData();
+        }
+      })
+      .catch(() => {
+        setAuthStatus({ configured: false, authenticated: false, username: null, source: 'unconfigured' });
+        setAuthChecked(true);
+      });
+  }, [loadAllData]);
+
+  function handleAuthenticated(token: string, username: string) {
+    setAuthToken(token);
+    setAuthStatus((prev) => ({
+      configured: true,
+      authenticated: true,
+      username,
+      source: prev?.source === 'unconfigured' ? 'preview_setup' : prev?.source || 'server_env',
+    }));
+    loadAllData();
+  }
+
+  function handleLogout() {
+    setAuthToken(null);
+    setAuthStatus((prev) =>
+      prev ? { ...prev, authenticated: false, username: null } : null
+    );
+  }
+
+  if (!authChecked || !authStatus) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center text-sm text-slate-500">
+        Подключение к серверу админ-панели...
+      </div>
+    );
+  }
+
+  if (!authStatus.authenticated) {
+    return <AuthGate authStatus={authStatus} onAuthenticated={handleAuthenticated} />;
+  }
+
+  const navItems: Array<{ key: RouteKey; label: string; icon: typeof LayoutDashboard }> = [
+    { key: 'overview', label: 'Обзор', icon: LayoutDashboard },
+    { key: 'channels', label: 'Каналы Twitch', icon: Radio },
+    { key: 'videos', label: 'Видео и статусы', icon: Film },
+    { key: 'uploads', label: 'Загрузки YouTube', icon: UploadCloud },
+    { key: 'settings', label: 'Настройки', icon: SettingsIcon },
+    { key: 'docker', label: 'Docker Compose', icon: Container },
+  ];
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex w-64 shrink-0 bg-white border-r border-slate-200 flex-col">
+        <div className="h-14 px-5 border-b border-slate-200 flex items-center">
+          <a
+            href="/twitch/"
+            onClick={(e) => {
+              e.preventDefault();
+              navigate('overview');
+            }}
+            className="text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap"
+          >
+            igrovoikompas / twitch
+          </a>
+        </div>
+
+        <nav className="flex-1 p-3 space-y-1">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = route === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => navigate(item.key)}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                  active
+                    ? 'bg-violet-50 text-violet-900'
+                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                }`}
+              >
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-violet-700' : 'text-slate-400'}`} />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-4 border-t border-slate-200 flex items-center justify-between gap-2 text-xs">
+          <div className="truncate">
+            <div className="font-medium text-slate-900 truncate">{authStatus.username}</div>
+            <div className="text-slate-500">Администратор</div>
+          </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            title="Выйти"
+            className="p-1.5 text-slate-500 hover:text-slate-900 rounded-md hover:bg-slate-100 cursor-pointer shrink-0"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
+        </div>
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden bg-slate-950/40 flex">
+          <aside className="w-64 bg-white h-full border-r border-slate-200 flex flex-col">
+            <div className="h-14 px-5 border-b border-slate-200 flex items-center justify-between">
+              <span className="text-sm font-bold text-slate-900">igrovoikompas / twitch</span>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="p-1 text-slate-500 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <nav className="flex-1 p-3 space-y-1">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = route === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => navigate(item.key)}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-lg cursor-pointer ${
+                      active ? 'bg-violet-50 text-violet-900' : 'text-slate-600'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+            <div className="p-4 border-t border-slate-200 flex items-center justify-between text-xs">
+              <span className="font-medium text-slate-800">{authStatus.username}</span>
+              <button type="button" onClick={handleLogout} className="text-slate-600 cursor-pointer">
+                Выйти
+              </button>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content Shell */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="h-14 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-1.5 text-slate-600 hover:text-slate-900 cursor-pointer"
+              aria-label="Открыть меню"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="flex items-center gap-2 text-sm truncate">
+              <span className="text-slate-400 hidden sm:inline">igrovoikompas.ru / twitch /</span>
+              <h1 className="font-semibold text-slate-900 truncate">{ROUTE_TITLES[route]}</h1>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={loadAllData}
+            disabled={loadingData}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingData ? 'animate-spin' : ''}`} />
+            <span>Обновить</span>
+          </button>
+        </header>
+
+        <main className="flex-1 p-4 sm:p-6 max-w-[1280px] w-full mx-auto space-y-4">
+          {notice && (
+            <div
+              className={`px-4 py-2.5 text-xs font-medium rounded-lg border flex items-center justify-between gap-4 ${
+                notice.type === 'error'
+                  ? 'bg-red-50 border-red-200 text-red-800'
+                  : 'bg-white border-slate-300 text-slate-800'
+              }`}
+            >
+              <span>{notice.text}</span>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                className="text-current opacity-60 hover:opacity-100 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {route === 'overview' && (
+            <OverviewView
+              summary={summary}
+              loading={loadingData}
+              onNavigateVideos={(status) => {
+                setVideoStatusFilter(status || 'all');
+                navigate('videos');
+              }}
+              onRunCleanup={async () => {
+                setCleanupBusy(true);
+                try {
+                  const res = await api.runCleanup();
+                  showNotice(
+                    'info',
+                    res.deletedCount > 0
+                      ? `Автоочистка выполнена: удалено файлов — ${res.deletedCount}.`
+                      : 'Просроченных файлов старше 20 дней не обнаружено.'
+                  );
+                  await loadAllData();
+                } catch (err) {
+                  showNotice('error', err instanceof Error ? err.message : 'Ошибка очистки.');
+                } finally {
+                  setCleanupBusy(false);
+                }
+              }}
+              cleanupBusy={cleanupBusy}
+            />
+          )}
+
+          {route === 'channels' && (
+            <ChannelsView
+              channels={channels}
+              settings={settings}
+              loading={loadingData}
+              onCreateChannel={async (data) => {
+                await api.createChannel(data);
+                showNotice('info', 'Канал Twitch добавлен в мониторинг.');
+                await loadAllData();
+              }}
+              onUpdateChannel={async (id, data) => {
+                await api.updateChannel(id, data);
+                await loadAllData();
+              }}
+              onDeleteChannel={async (id) => {
+                await api.deleteChannel(id);
+                showNotice('info', 'Канал удалён.');
+                await loadAllData();
+              }}
+              onPollChannel={async (id) => {
+                try {
+                  const res = await api.pollChannel(id);
+                  showNotice(
+                    'info',
+                    res.message || `Опрос завершён: новых видео — ${res.discoveredCount}.`
+                  );
+                  await loadAllData();
+                } catch (err) {
+                  showNotice('error', err instanceof Error ? err.message : 'Ошибка опроса.');
+                }
+              }}
+            />
+          )}
+
+          {route === 'videos' && (
+            <VideosView
+              videos={videos}
+              channels={channels}
+              settings={settings}
+              statusFilter={videoStatusFilter}
+              onStatusFilterChange={setVideoStatusFilter}
+              loading={loadingData}
+              onCreateVideo={async (data) => {
+                await api.createVideo(data);
+                showNotice('info', 'Ссылка добавлена в очередь обработки.');
+                await loadAllData();
+              }}
+              onAdvanceVideo={async (id) => {
+                try {
+                  await api.advanceVideo(id);
+                  showNotice('info', 'Этап обработки видео обновлён.');
+                  await loadAllData();
+                } catch (err) {
+                  showNotice('error', err instanceof Error ? err.message : 'Не удалось выполнить этап.');
+                }
+              }}
+              onRetryVideo={async (id) => {
+                await api.retryVideo(id);
+                showNotice('info', 'Видео возвращено в очередь.');
+                await loadAllData();
+              }}
+              onDeleteLocalFile={async (id) => {
+                try {
+                  await api.deleteLocalFile(id);
+                  showNotice('info', 'Локальный видеофайл удалён с диска.');
+                  await loadAllData();
+                } catch (err) {
+                  showNotice('error', err instanceof Error ? err.message : 'Ошибка удаления файла.');
+                }
+              }}
+              onDeleteVideo={async (id) => {
+                await api.deleteVideo(id);
+                showNotice('info', 'Запись о видео удалена.');
+                await loadAllData();
+              }}
+              onUpdateVideo={async (id, data) => {
+                await api.updateVideo(id, data);
+                await loadAllData();
+              }}
+              onAnalyzeAi={async (id) => {
+                try {
+                  await api.analyzeVideoAi(id);
+                  showNotice('info', 'Gemini AI сформировал метаданные и хайлайты для FFmpeg.');
+                  await loadAllData();
+                } catch (err) {
+                  showNotice('error', err instanceof Error ? err.message : 'Ошибка Gemini AI.');
+                }
+              }}
+            />
+          )}
+
+          {route === 'uploads' && (
+            <UploadsView
+              jobs={uploads}
+              settings={settings}
+              summary={summary}
+              loading={loadingData}
+              onToggleOAuth={async () => {
+                await api.updateSettings({
+                  youtube_oauth_connected: !settings.youtube_oauth_connected,
+                });
+                await loadAllData();
+              }}
+            />
+          )}
+
+          {route === 'settings' && (
+            <SettingsView
+              settings={settings}
+              authStatus={authStatus}
+              onSave={async (next) => {
+                await api.updateSettings(next);
+                showNotice('info', 'Настройки системы сохранены.');
+                await loadAllData();
+              }}
+            />
+          )}
+
+          {route === 'docker' && <DockerBundleView files={dockerFiles} loading={loadingData} />}
+        </main>
+      </div>
+    </div>
+  );
+}

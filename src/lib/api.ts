@@ -1,0 +1,158 @@
+import type {
+  AppSettings,
+  AuthStatus,
+  Channel,
+  DashboardSummary,
+  DockerBundleFile,
+  UploadJob,
+  Video,
+} from '../types.ts';
+
+let memoryToken: string | null = null;
+
+export function setAuthToken(token: string | null): void {
+  memoryToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return memoryToken;
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (memoryToken) {
+    headers.set('Authorization', `Bearer ${memoryToken}`);
+  }
+
+  const res = await fetch(`/twitch/api${path}`, {
+    ...init,
+    headers,
+  });
+
+  if (!res.ok) {
+    let errorMessage = `Ошибка сервера (${res.status})`;
+    try {
+      const payload = (await res.json()) as { error?: string };
+      if (payload?.error) errorMessage = payload.error;
+    } catch {
+      // Ignore non-JSON body
+    }
+    throw new Error(errorMessage);
+  }
+
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getAuthStatus: () => request<AuthStatus>('/auth/status'),
+  login: (username: string, password: string) =>
+    request<{ token: string; username: string }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  setupAdmin: (username: string, password: string) =>
+    request<{ token: string; username: string }>('/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+
+  getDashboard: () => request<DashboardSummary>('/dashboard'),
+
+  listChannels: () => request<Channel[]>('/channels'),
+  createChannel: (data: {
+    twitch_url: string;
+    name?: string;
+    poll_interval_minutes: number;
+    auto_upload: boolean;
+    ai_clipping_enabled: boolean | null;
+  }) =>
+    request<Channel>('/channels', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateChannel: (id: number, data: Partial<Channel>) =>
+    request<Channel>(`/channels/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  deleteChannel: (id: number) =>
+    request<{ deleted: boolean; id: number }>(`/channels/${id}`, {
+      method: 'DELETE',
+    }),
+  pollChannel: (id: number) =>
+    request<{ channel: Channel; discoveredCount: number; mode: string; message?: string }>(
+      `/channels/${id}/poll`,
+      { method: 'POST' }
+    ),
+
+  listVideos: () => request<Video[]>('/videos'),
+  createVideo: (data: { source_url: string; title?: string; youtube_privacy?: string }) =>
+    request<Video>('/videos', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateVideo: (id: number, data: Partial<Video>) =>
+    request<Video>(`/videos/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  advanceVideo: (id: number) =>
+    request<Video>(`/videos/${id}/advance`, {
+      method: 'POST',
+    }),
+  retryVideo: (id: number) =>
+    request<Video>(`/videos/${id}/retry`, {
+      method: 'POST',
+    }),
+  deleteLocalFile: (id: number) =>
+    request<Video>(`/videos/${id}/local-file`, {
+      method: 'DELETE',
+    }),
+  deleteVideo: (id: number) =>
+    request<{ deleted: boolean; id: number }>(`/videos/${id}`, {
+      method: 'DELETE',
+    }),
+  analyzeVideoAi: (id: number) =>
+    request<Video>(`/videos/${id}/ai-analyze`, {
+      method: 'POST',
+    }),
+
+  listUploads: () => request<UploadJob[]>('/uploads'),
+
+  getSettings: () => request<AppSettings>('/settings'),
+  updateSettings: (data: Partial<AppSettings>) =>
+    request<AppSettings>('/settings', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  runCleanup: () =>
+    request<{ deletedCount: number; freedBytes: number }>('/maintenance/cleanup-expired', {
+      method: 'POST',
+    }),
+
+  getDockerFiles: () => request<DockerBundleFile[]>('/docker-bundle/files'),
+
+  downloadDockerZip: async () => {
+    const headers = new Headers();
+    if (memoryToken) {
+      headers.set('Authorization', `Bearer ${memoryToken}`);
+    }
+    const res = await fetch('/twitch/api/docker-bundle/download', { headers });
+    if (!res.ok) {
+      throw new Error('Не удалось скачать Docker Compose архив.');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'twitch-youtube-docker-bundle.zip';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+};
