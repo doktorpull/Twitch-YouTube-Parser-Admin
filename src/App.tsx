@@ -25,6 +25,7 @@ import type {
   Channel,
   DashboardSummary,
   DockerBundleFile,
+  MediaCapabilities,
   UploadJob,
   Video,
   VideoStatus,
@@ -63,6 +64,7 @@ function parseRouteFromPath(pathname: string): RouteKey {
 
 const DEFAULT_SETTINGS_STATE: AppSettings = {
   ai_clipping_enabled: false,
+  download_quality: 'best',
   poll_interval_default: 15,
   max_uploads_per_day: 6,
   youtube_default_privacy: 'unlisted',
@@ -88,6 +90,7 @@ export default function App() {
   const [uploads, setUploads] = useState<UploadJob[]>([]);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS_STATE);
   const [oauthInfo, setOauthInfo] = useState<YouTubeOAuthInfo | null>(null);
+  const [capabilities, setCapabilities] = useState<MediaCapabilities | null>(null);
   const [dockerFiles, setDockerFiles] = useState<DockerBundleFile[]>([]);
 
   const [loadingData, setLoadingData] = useState(false);
@@ -125,13 +128,14 @@ export default function App() {
   const loadAllData = useCallback(async () => {
     setLoadingData(true);
     try {
-      const [dashRes, chRes, vidRes, upRes, setRes, oauthRes, docRes] = await Promise.all([
+      const [dashRes, chRes, vidRes, upRes, setRes, oauthRes, capRes, docRes] = await Promise.all([
         api.getDashboard(),
         api.listChannels(),
         api.listVideos(),
         api.listUploads(),
         api.getSettings(),
         api.getYouTubeOAuthInfo(),
+        api.getSystemCapabilities(),
         api.getDockerFiles(),
       ]);
       setSummary(dashRes);
@@ -140,6 +144,7 @@ export default function App() {
       setUploads(upRes);
       setSettings(setRes);
       setOauthInfo(oauthRes);
+      setCapabilities(capRes);
       setDockerFiles(docRes);
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Ошибка загрузки данных.');
@@ -147,6 +152,15 @@ export default function App() {
       setLoadingData(false);
     }
   }, [showNotice]);
+
+  useEffect(() => {
+    const hasActiveJob = videos.some((v) => v.status === 'downloading' || v.status === 'uploading');
+    if (!hasActiveJob || !authStatus?.authenticated) return;
+    const timer = setInterval(() => {
+      void loadAllData();
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [videos, authStatus?.authenticated, loadAllData]);
 
   useEffect(() => {
     api
@@ -418,6 +432,7 @@ export default function App() {
               videos={videos}
               channels={channels}
               settings={settings}
+              capabilities={capabilities}
               statusFilter={videoStatusFilter}
               onStatusFilterChange={setVideoStatusFilter}
               loading={loadingData}

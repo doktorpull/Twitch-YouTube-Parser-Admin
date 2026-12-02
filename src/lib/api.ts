@@ -4,8 +4,10 @@ import type {
   Channel,
   DashboardSummary,
   DockerBundleFile,
+  MediaCapabilities,
   UploadJob,
   Video,
+  VideoFileInfo,
   YouTubeOAuthInfo,
 } from '../types.ts';
 
@@ -120,6 +122,7 @@ export const api = {
     request<Video>(`/videos/${id}/ai-analyze`, {
       method: 'POST',
     }),
+  getVideoFileInfo: (id: number) => request<VideoFileInfo>(`/videos/${id}/file-info`),
 
   listUploads: () => request<UploadJob[]>('/uploads'),
 
@@ -130,6 +133,8 @@ export const api = {
     ),
   disconnectYouTubeOAuth: () =>
     request<YouTubeOAuthInfo>('/youtube/oauth/disconnect', { method: 'POST' }),
+
+  getSystemCapabilities: () => request<MediaCapabilities>('/system/capabilities'),
 
   getSettings: () => request<AppSettings>('/settings'),
   updateSettings: (data: Partial<AppSettings>) =>

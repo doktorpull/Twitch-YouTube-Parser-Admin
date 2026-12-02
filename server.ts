@@ -10,7 +10,9 @@ import {
   getAuthStatus,
   requireAdmin,
   signSessionToken,
+  signVideoStreamToken,
   verifyCredentials,
+  verifyVideoStreamToken,
 } from './server/auth.ts';
 import {
   addLog,
@@ -29,16 +31,23 @@ import {
 } from './server/db.ts';
 import { buildDockerBundleFiles, createDockerBundleZip } from './server/dockerBundle.ts';
 import { generateVideoAiPackage } from './server/gemini.ts';
+import {
+  getMediaCapabilities,
+  probeLocalMediaFile,
+  probeTwitchVideoMetadata,
+  resolveYtDlp,
+  startRealDownloadJob,
+} from './server/media.ts';
 import { resolveSafeStoragePath, sanitizeString, validateTwitchUrl } from './server/security.ts';
 import {
   buildYouTubeOAuthUrl,
   clearStoredYouTubeTokens,
   exchangeCodeForYouTubeTokens,
   getYouTubeOAuthPublicInfo,
-  uploadVideoToYouTubeIfRealFile,
+  uploadVideoToYouTubeReal,
   verifyOAuthState,
 } from './server/youtube.ts';
-import type { VideoStatus, YouTubePrivacy } from './src/types.ts';
+import type { DownloadQuality, VideoStatus, YouTubePrivacy } from './src/types.ts';
 
 function escapeHtml(input: string): string {
   return input
@@ -137,8 +146,190 @@ apiRouter.get(['/youtube/oauth/callback', '/youtube/oauth/callback/'], async (re
   }
 });
 
+// Range-capable local video stream endpoint authorized via short-lived video-scoped HMAC token or admin Bearer
+apiRouter.get('/videos/:id/stream', (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Некорректный ID видео.' });
+    return;
+  }
+
+  const queryToken = typeof req.query?.token === 'string' ? req.query.token : '';
+  const tokenOk = queryToken ? verifyVideoStreamToken(queryToken, id) : false;
+  const bearerOk = !tokenOk && getAuthStatus(req).authenticated;
+  if (!tokenOk && !bearerOk) {
+    res.status(401).json({ error: 'Требуется авторизация для просмотра файла.' });
+    return;
+  }
+
+  const video = getVideoById(id);
+  if (!video || !video.local_path) {
+    res.status(404).json({ error: 'Локальный файл не найден.' });
+    return;
+  }
+
+  let fullPath: string;
+  try {
+    fullPath = resolveSafeStoragePath(STORAGE_DIR, video.local_path);
+  } catch {
+    res.status(400).json({ error: 'Недопустимый путь к файлу.' });
+    return;
+  }
+
+  if (!fs.existsSync(fullPath)) {
+    res.status(404).json({ error: 'Файл отсутствует на диске.' });
+    return;
+  }
+
+  const stat = fs.statSync(fullPath);
+  if (stat.size < 1024) {
+    res.status(422).json({ error: 'Файл не является воспроизводимым видео (размер меньше 1 КБ).' });
+    return;
+  }
+
+  const ext = path.extname(fullPath).toLowerCase();
+  const mime =
+    ext === '.webm'
+      ? 'video/webm'
+      : ext === '.mkv'
+      ? 'video/x-matroska'
+      : ext === '.ts'
+      ? 'video/mp2t'
+      : 'video/mp4';
+
+  if (req.query?.download === '1') {
+    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(fullPath)}"`);
+  }
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'private, no-store');
+
+  const range = req.headers.range;
+  if (range) {
+    const match = /^bytes=(\d+)-(\d*)$/.exec(range.trim());
+    if (!match) {
+      res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
+      return;
+    }
+    const start = Number(match[1]);
+    const end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
+    if (start >= stat.size || start > end) {
+      res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
+      return;
+    }
+    const chunkSize = end - start + 1;
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+      'Content-Length': chunkSize,
+      'Content-Type': mime,
+    });
+    fs.createReadStream(fullPath, { start, end }).pipe(res);
+    return;
+  }
+
+  res.writeHead(200, {
+    'Content-Length': stat.size,
+    'Content-Type': mime,
+  });
+  fs.createReadStream(fullPath).pipe(res);
+});
+
 // Protect all operational endpoints
 apiRouter.use(requireAdmin);
+
+apiRouter.get('/system/capabilities', async (_req, res) => {
+  res.json(await getMediaCapabilities());
+});
+
+apiRouter.get('/videos/:id/file-info', async (req, res) => {
+  const id = Number(req.params.id);
+  const video = getVideoById(id);
+  if (!video) {
+    res.status(404).json({ error: 'Видео не найдено.' });
+    return;
+  }
+
+  const dbSize = Number(video.file_size_bytes || 0);
+  if (!video.local_path) {
+    res.json({
+      exists_on_disk: false,
+      disk_size_bytes: 0,
+      db_size_bytes: dbSize,
+      is_playable: false,
+      resolution: null,
+      fps: null,
+      video_codec: null,
+      audio_codec: null,
+      bitrate_kbps: null,
+      stream_url: null,
+      warning: null,
+    });
+    return;
+  }
+
+  let fullPath: string;
+  try {
+    fullPath = resolveSafeStoragePath(STORAGE_DIR, video.local_path);
+  } catch {
+    res.status(400).json({ error: 'Недопустимый путь к файлу.' });
+    return;
+  }
+
+  if (!fs.existsSync(fullPath)) {
+    res.json({
+      exists_on_disk: false,
+      disk_size_bytes: 0,
+      db_size_bytes: dbSize,
+      is_playable: false,
+      resolution: null,
+      fps: null,
+      video_codec: null,
+      audio_codec: null,
+      bitrate_kbps: null,
+      stream_url: null,
+      warning: 'В базе указан локальный файл, но физически он не найден на диске в storage/videos/.',
+    });
+    return;
+  }
+
+  const stat = fs.statSync(fullPath);
+  const probe = await probeLocalMediaFile(fullPath);
+
+  if (probe.summaryLabel && probe.summaryLabel !== video.video_resolution) {
+    db.prepare('UPDATE videos SET video_resolution = ?, file_size_bytes = ? WHERE id = ?').run(
+      probe.summaryLabel,
+      stat.size,
+      id
+    );
+  }
+
+  const auth = getAuthStatus(req);
+  const streamToken = signVideoStreamToken(id, auth.username || 'admin');
+  const streamUrl = probe.isPlayable ? `/twitch/api/videos/${id}/stream?token=${encodeURIComponent(streamToken)}` : null;
+
+  let warning: string | null = null;
+  if (stat.size < 1024) {
+    warning = `На диске находится старый файл-заглушка (${stat.size} Б) вместо видео (в БД числилось ${(dbSize / (1024 * 1024)).toFixed(1)} МБ). Нажмите «Сбросить и скачать заново», чтобы загрузить настоящее видео через yt-dlp.`;
+  } else if (!probe.isPlayable) {
+    warning = 'Файл на диске не содержит корректного видеопотока MP4/WebM и не может быть воспроизведён.';
+  } else if (Math.abs(stat.size - dbSize) > 1024 * 1024) {
+    warning = `Размер в базе обновлён по факту на диске: ${(stat.size / (1024 * 1024)).toFixed(1)} МБ.`;
+    db.prepare('UPDATE videos SET file_size_bytes = ? WHERE id = ?').run(stat.size, id);
+  }
+
+  res.json({
+    exists_on_disk: true,
+    disk_size_bytes: stat.size,
+    db_size_bytes: dbSize,
+    is_playable: probe.isPlayable,
+    resolution: probe.resolution,
+    fps: probe.fps,
+    video_codec: probe.videoCodec,
+    audio_codec: probe.audioCodec,
+    bitrate_kbps: probe.bitrateKbps,
+    stream_url: streamUrl,
+    warning,
+  });
+});
 
 apiRouter.get('/dashboard', (_req, res) => {
   res.json(getDashboardSummary());
@@ -233,10 +424,23 @@ apiRouter.post('/channels/:id/poll', async (req, res) => {
 
   // Attempt real yt-dlp --flat-playlist if binary exists on host
   try {
+    const ytdlp = await resolveYtDlp();
+    if (!ytdlp) {
+      addLog('warning', 'worker-discovery', `Проверка ${channel.name}: бинарник yt-dlp не найден на сервере.`);
+      res.json({
+        channel: getChannelById(id),
+        discoveredCount: 0,
+        mode: 'missing-yt-dlp',
+        message: 'Метка опроса обновлена, но yt-dlp не установлен на сервере (pip install yt-dlp).',
+      });
+      return;
+    }
+
     const archivePath = resolveSafeStoragePath(STORAGE_DIR, 'download-archive.txt');
     const { stdout } = await execFileAsync(
-      'yt-dlp',
+      ytdlp.bin,
       [
+        ...ytdlp.baseArgs,
         '--flat-playlist',
         '--dump-single-json',
         '--playlist-end',
@@ -245,7 +449,7 @@ apiRouter.post('/channels/:id/poll', async (req, res) => {
         archivePath,
         `${channel.twitch_url}/videos`,
       ],
-      { timeout: 15000 }
+      { timeout: 20000 }
     );
     const parsed = JSON.parse(stdout || '{}') as { entries?: Array<{ id?: string; title?: string; url?: string; duration?: number }> };
     const entries = Array.isArray(parsed.entries) ? parsed.entries : [];
@@ -299,7 +503,7 @@ apiRouter.get('/videos', (_req, res) => {
   res.json(listVideos());
 });
 
-apiRouter.post('/videos', (req, res) => {
+apiRouter.post('/videos', async (req, res) => {
   try {
     const parsed = validateTwitchUrl(String(req.body?.source_url || ''));
     if (parsed.kind === 'channel' || !parsed.twitchVideoId) {
@@ -307,8 +511,20 @@ apiRouter.post('/videos', (req, res) => {
       return;
     }
 
-    const title = sanitizeString(req.body?.title, 200) || `Twitch ${parsed.kind === 'clip' ? 'клип' : 'VOD'} ${parsed.twitchVideoId}`;
-    const duration = Math.max(0, Math.round(Number(req.body?.duration_seconds) || 1800));
+    let title = sanitizeString(req.body?.title, 200);
+    let duration = Number(req.body?.duration_seconds) || 0;
+
+    if (!title || duration <= 0) {
+      const probed = await probeTwitchVideoMetadata(parsed.normalizedUrl);
+      if (!title && probed?.title) title = probed.title;
+      if (duration <= 0 && probed?.durationSeconds) duration = probed.durationSeconds;
+    }
+
+    if (!title) {
+      title = `Twitch ${parsed.kind === 'clip' ? 'клип' : 'VOD'} ${parsed.twitchVideoId}`;
+    }
+    duration = Math.max(0, Math.round(duration));
+
     const privacy = (['unlisted', 'private', 'public'].includes(String(req.body?.youtube_privacy))
       ? String(req.body.youtube_privacy)
       : getSettings().youtube_default_privacy) as YouTubePrivacy;
@@ -366,45 +582,38 @@ apiRouter.post('/videos/:id/advance', async (req, res) => {
 
   const settings = getSettings();
   const channel = video.channel_id ? getChannelById(video.channel_id) : null;
-  const aiEnabled = channel?.ai_clipping_enabled !== null && channel?.ai_clipping_enabled !== undefined
-    ? channel.ai_clipping_enabled
-    : settings.ai_clipping_enabled;
+  const aiEnabled =
+    channel?.ai_clipping_enabled !== null && channel?.ai_clipping_enabled !== undefined
+      ? channel.ai_clipping_enabled
+      : settings.ai_clipping_enabled;
 
   const now = new Date();
   const nowStr = now.toISOString();
-  let nextStatus: VideoStatus = video.status;
 
-  if (video.status === 'discovered' || video.status === 'downloading') {
-    // Transition to downloaded with local file and 20-day retention deadline
-    const fileName = `${video.twitch_video_id}.mp4`;
-    const filePath = resolveSafeStoragePath(STORAGE_DIR, fileName);
-    if (!fs.existsSync(filePath)) {
-      fs.writeFileSync(filePath, `TWITCH_VOD_ARTIFACT_${video.twitch_video_id}`);
-    }
-    const simulatedBytes = Math.max(250_000_000, video.duration_seconds * 420_000);
-    const expiresAt = new Date(now.getTime() + settings.retention_days * 86_400_000).toISOString();
+  if (video.status === 'discovered') {
+    startRealDownloadJob(video, aiEnabled);
+    res.status(202).json(getVideoById(id));
+    return;
+  }
 
-    nextStatus = aiEnabled ? 'downloaded' : 'ready_to_upload';
-    db.prepare(
-      `UPDATE videos
-       SET status = ?, local_path = ?, file_size_bytes = ?, local_file_status = 'present',
-           downloaded_at = ?, retention_expires_at = ?, error_message = NULL, updated_at = ?
-       WHERE id = ?`
-    ).run(nextStatus, fileName, simulatedBytes, nowStr, expiresAt, nowStr, id);
+  if (video.status === 'downloading') {
+    res.status(202).json(video);
+    return;
+  }
 
-    db.prepare('INSERT OR IGNORE INTO download_archive (twitch_video_id, source_url, recorded_at) VALUES (?, ?, ?)').run(
-      video.twitch_video_id,
-      video.source_url,
-      nowStr
-    );
-    addLog('info', 'worker-download', `Видео ${video.twitch_video_id} скачано (${fileName}), срок хранения: ${settings.retention_days} дн.`);
-  } else if (video.status === 'downloaded' || video.status === 'ai_processing') {
-    nextStatus = 'ready_to_upload';
-    db.prepare('UPDATE videos SET status = ?, updated_at = ? WHERE id = ?').run(nextStatus, nowStr, id);
-    addLog('info', 'worker-ai', `Видео ${video.twitch_video_id} готово к загрузке на YouTube.`);
-  } else if (video.status === 'ready_to_upload' || video.status === 'uploading') {
+  if (video.status === 'downloaded' || video.status === 'ai_processing') {
+    db.prepare(`UPDATE videos SET status = 'ready_to_upload', updated_at = ? WHERE id = ?`).run(nowStr, id);
+    addLog('info', 'worker-ai', `Видео ${video.twitch_video_id} переведено в статус «Готово к загрузке».`);
+    res.json(getVideoById(id));
+    return;
+  }
+
+  if (video.status === 'ready_to_upload') {
     const summary = getDashboardSummary();
-    if (summary.quota_used_today + 1600 > summary.quota_limit_daily || summary.uploads_today >= settings.max_uploads_per_day) {
+    if (
+      summary.quota_used_today + 1600 > summary.quota_limit_daily ||
+      summary.uploads_today >= settings.max_uploads_per_day
+    ) {
       db.prepare(
         `INSERT INTO upload_jobs (video_id, youtube_channel_id, status, quota_consumed, retry_count, error_message, scheduled_at, created_at)
          VALUES (?, ?, 'quota_paused', 0, 0, ?, ?, ?)`
@@ -419,44 +628,60 @@ apiRouter.post('/videos/:id/advance', async (req, res) => {
       return;
     }
 
-    let ytId = `yt_${video.twitch_video_id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 9)}`;
-    let uploadMode: 'youtube-api' | 'preview-simulated' = 'preview-simulated';
-    if (video.local_path) {
-      try {
-        const resolved = resolveSafeStoragePath(STORAGE_DIR, video.local_path);
-        if (fs.existsSync(resolved)) {
-          const uploadRes = await uploadVideoToYouTubeIfRealFile(video, resolved);
-          ytId = uploadRes.youtubeVideoId;
-          uploadMode = uploadRes.mode;
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Ошибка загрузки на YouTube';
-        db.prepare(`UPDATE videos SET status = 'error', error_message = ?, updated_at = ? WHERE id = ?`).run(msg, nowStr, id);
-        addLog('error', 'worker-upload', `Сбой загрузки ${video.twitch_video_id}: ${msg}`);
-        res.status(502).json({ error: msg });
-        return;
-      }
+    if (!video.local_path) {
+      res.status(400).json({ error: 'Локальный файл не найден. Сначала скачайте видео через yt-dlp.' });
+      return;
     }
 
+    const resolved = resolveSafeStoragePath(STORAGE_DIR, video.local_path);
     const oauthInfo = getYouTubeOAuthPublicInfo();
     const targetChannelId = oauthInfo.channel_id || 'UC_igrovoikompas_vod';
 
-    db.prepare(
-      `UPDATE videos
-       SET status = 'published', youtube_video_id = ?, youtube_privacy = ?, error_message = NULL, updated_at = ?
-       WHERE id = ?`
-    ).run(ytId, video.youtube_privacy || settings.youtube_default_privacy, nowStr, id);
-
-    db.prepare(
-      `INSERT INTO upload_jobs (video_id, youtube_channel_id, status, quota_consumed, retry_count, scheduled_at, completed_at, created_at)
-       VALUES (?, ?, 'completed', 1600, 0, ?, ?, ?)`
-    ).run(id, targetChannelId, nowStr, nowStr, nowStr);
-
-    addLog(
-      'info',
-      'worker-upload',
-      `Видео ${video.twitch_video_id} опубликовано на YouTube (${ytId}, статус: ${video.youtube_privacy}, режим: ${uploadMode}).`
+    db.prepare(`UPDATE videos SET status = 'uploading', error_message = NULL, updated_at = ? WHERE id = ?`).run(
+      nowStr,
+      id
     );
+    addLog('info', 'worker-upload', `Начата загрузка ${video.twitch_video_id} на YouTube...`);
+
+    void (async () => {
+      try {
+        const uploadRes = await uploadVideoToYouTubeReal(video, resolved);
+        const doneStr = new Date().toISOString();
+
+        db.prepare(
+          `UPDATE videos
+           SET status = 'published', youtube_video_id = ?, youtube_privacy = ?, error_message = NULL, updated_at = ?
+           WHERE id = ?`
+        ).run(uploadRes.youtubeVideoId, video.youtube_privacy || settings.youtube_default_privacy, doneStr, id);
+
+        db.prepare(
+          `INSERT INTO upload_jobs (video_id, youtube_channel_id, status, quota_consumed, retry_count, scheduled_at, completed_at, created_at)
+           VALUES (?, ?, 'completed', 1600, 0, ?, ?, ?)`
+        ).run(id, targetChannelId, nowStr, doneStr, nowStr);
+
+        addLog(
+          'info',
+          'worker-upload',
+          `Видео ${video.twitch_video_id} опубликовано на YouTube (${uploadRes.youtubeVideoId}, статус: ${video.youtube_privacy}).`
+        );
+      } catch (err) {
+        const failStr = new Date().toISOString();
+        const msg = err instanceof Error ? err.message : 'Ошибка загрузки на YouTube.';
+        db.prepare(`UPDATE videos SET status = 'error', error_message = ?, updated_at = ? WHERE id = ?`).run(
+          msg,
+          failStr,
+          id
+        );
+        db.prepare(
+          `INSERT INTO upload_jobs (video_id, youtube_channel_id, status, quota_consumed, retry_count, error_message, scheduled_at, created_at)
+           VALUES (?, ?, 'failed', 0, 0, ?, ?, ?)`
+        ).run(id, targetChannelId, msg, nowStr, nowStr);
+        addLog('error', 'worker-upload', `Сбой загрузки ${video.twitch_video_id}: ${msg}`);
+      }
+    })();
+
+    res.status(202).json(getVideoById(id));
+    return;
   }
 
   res.json(getVideoById(id));
@@ -469,11 +694,35 @@ apiRouter.post('/videos/:id/retry', (req, res) => {
     res.status(404).json({ error: 'Видео не найдено.' });
     return;
   }
-  db.prepare(`UPDATE videos SET status = 'discovered', error_message = NULL, updated_at = ? WHERE id = ?`).run(
-    new Date().toISOString(),
-    id
-  );
-  addLog('info', 'videos', `Повторный запуск обработки для ${video.twitch_video_id}.`);
+
+  if (video.local_file_status === 'present') {
+    deleteLocalVideoFile(id);
+  }
+
+  db.prepare('DELETE FROM download_archive WHERE twitch_video_id = ?').run(video.twitch_video_id);
+  try {
+    const archivePath = resolveSafeStoragePath(STORAGE_DIR, 'download-archive.txt');
+    if (fs.existsSync(archivePath)) {
+      const numericId = video.twitch_video_id.replace(/^v/, '');
+      const lines = fs
+        .readFileSync(archivePath, 'utf8')
+        .split(/\r?\n/)
+        .filter((line) => line.trim() && !line.includes(numericId));
+      fs.writeFileSync(archivePath, lines.join('\n') + (lines.length ? '\n' : ''));
+    }
+  } catch {
+    // Ignore archive rewrite errors
+  }
+
+  db.prepare(
+    `UPDATE videos
+     SET status = 'discovered', local_path = NULL, file_size_bytes = 0, video_resolution = NULL,
+         local_file_status = 'none', downloaded_at = NULL, retention_expires_at = NULL,
+         youtube_video_id = NULL, error_message = NULL, updated_at = ?
+     WHERE id = ?`
+  ).run(new Date().toISOString(), id);
+
+  addLog('info', 'videos', `Задача ${video.twitch_video_id} сброшена для повторного скачивания и загрузки.`);
   res.json(getVideoById(id));
 });
 
@@ -579,8 +828,10 @@ apiRouter.get('/settings', (_req, res) => {
 
 apiRouter.put('/settings', (req, res) => {
   const body = req.body || {};
+  const allowedQualities: DownloadQuality[] = ['best', '1080p', '720p', '480p', '360p'];
   const updated = updateSettings({
     ai_clipping_enabled: body.ai_clipping_enabled !== undefined ? Boolean(body.ai_clipping_enabled) : undefined,
+    download_quality: allowedQualities.includes(body.download_quality) ? body.download_quality : undefined,
     poll_interval_default: body.poll_interval_default !== undefined ? Number(body.poll_interval_default) : undefined,
     max_uploads_per_day: body.max_uploads_per_day !== undefined ? Number(body.max_uploads_per_day) : undefined,
     youtube_default_privacy: ['unlisted', 'private', 'public'].includes(body.youtube_default_privacy)
@@ -594,7 +845,11 @@ apiRouter.put('/settings', (req, res) => {
     youtube_oauth_connected: body.youtube_oauth_connected !== undefined ? Boolean(body.youtube_oauth_connected) : undefined,
     youtube_daily_quota_limit: body.youtube_daily_quota_limit !== undefined ? Number(body.youtube_daily_quota_limit) : undefined,
   });
-  addLog('info', 'settings', `Настройки системы обновлены (AI: ${updated.ai_clipping_enabled ? 'вкл' : 'выкл'}, TTL: ${updated.retention_days} дн.).`);
+  addLog(
+    'info',
+    'settings',
+    `Настройки системы обновлены (качество: ${updated.download_quality}, AI: ${updated.ai_clipping_enabled ? 'вкл' : 'выкл'}, TTL: ${updated.retention_days} дн.).`
+  );
   res.json(updated);
 });
 

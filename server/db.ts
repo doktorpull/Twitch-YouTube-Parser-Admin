@@ -49,6 +49,7 @@ db.exec(`
     status TEXT NOT NULL DEFAULT 'discovered',
     local_path TEXT,
     file_size_bytes INTEGER NOT NULL DEFAULT 0,
+    video_resolution TEXT,
     local_file_status TEXT NOT NULL DEFAULT 'none',
     downloaded_at TEXT,
     retention_expires_at TEXT,
@@ -106,8 +107,15 @@ db.exec(`
   );
 `);
 
+// Safe column migration for existing SQLite databases on VPS
+const videoColumns = db.prepare('PRAGMA table_info(videos)').all() as Array<{ name: string }>;
+if (!videoColumns.some((c) => c.name === 'video_resolution')) {
+  db.exec('ALTER TABLE videos ADD COLUMN video_resolution TEXT;');
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
   ai_clipping_enabled: false,
+  download_quality: 'best',
   poll_interval_default: 15,
   max_uploads_per_day: 6,
   youtube_default_privacy: 'unlisted',
@@ -151,9 +159,15 @@ export function getSettings(): AppSettings {
 
 export function updateSettings(partial: Partial<AppSettings>): AppSettings {
   const current = getSettings();
+  const allowedQualities = ['best', '1080p', '720p', '480p', '360p'];
+  const nextQuality = allowedQualities.includes(String(partial.download_quality))
+    ? (partial.download_quality as AppSettings['download_quality'])
+    : current.download_quality;
+
   const next: AppSettings = {
     ...current,
     ...partial,
+    download_quality: nextQuality,
     retention_days: Math.max(1, Math.min(365, Number(partial.retention_days ?? current.retention_days) || 20)),
     poll_interval_default: Math.max(5, Math.min(1440, Number(partial.poll_interval_default ?? current.poll_interval_default) || 15)),
     max_uploads_per_day: Math.max(1, Math.min(50, Number(partial.max_uploads_per_day ?? current.max_uploads_per_day) || 6)),
@@ -493,6 +507,7 @@ function mapVideoRow(row: Record<string, unknown>): Video {
     status: String(row.status) as VideoStatus,
     local_path: row.local_path ? String(row.local_path) : null,
     file_size_bytes: Number(row.file_size_bytes || 0),
+    video_resolution: row.video_resolution ? String(row.video_resolution) : null,
     local_file_status: String(row.local_file_status || 'none') as LocalFileStatus,
     downloaded_at: row.downloaded_at ? String(row.downloaded_at) : null,
     retention_expires_at: row.retention_expires_at ? String(row.retention_expires_at) : null,

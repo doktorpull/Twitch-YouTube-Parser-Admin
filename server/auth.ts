@@ -214,3 +214,33 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction): v
   }
   next();
 }
+
+export function signVideoStreamToken(videoId: number, username: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      vid: videoId,
+      u: username,
+      exp: Date.now() + 30 * 60 * 1000,
+    })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(`stream:${payload}`).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+export function verifyVideoStreamToken(token: string, expectedVideoId: number): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(`stream:${payload}`).digest('base64url');
+  if (!constantTimeEquals(sig, expectedSig)) return false;
+
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      vid?: number;
+      exp?: number;
+    };
+    return decoded.vid === expectedVideoId && typeof decoded.exp === 'number' && decoded.exp >= Date.now();
+  } catch {
+    return false;
+  }
+}

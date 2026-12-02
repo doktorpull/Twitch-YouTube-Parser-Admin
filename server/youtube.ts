@@ -376,17 +376,26 @@ async function getValidAccessToken(): Promise<string | null> {
   return data.access_token;
 }
 
-export async function uploadVideoToYouTubeIfRealFile(
+export async function uploadVideoToYouTubeReal(
   video: Video,
   resolvedFilePath: string
-): Promise<{ youtubeVideoId: string; mode: 'youtube-api' | 'preview-simulated' }> {
-  const stat = fs.statSync(resolvedFilePath);
-  const accessToken = await getValidAccessToken();
+): Promise<{ youtubeVideoId: string }> {
+  if (!fs.existsSync(resolvedFilePath)) {
+    throw new Error('Локальный видеофайл не найден на диске. Скачайте видео заново.');
+  }
 
-  // Only invoke live YouTube resumable upload if OAuth is connected AND file is a real media binary (> 2 KB)
-  if (!accessToken || stat.size < 2048) {
-    const fallbackId = `yt_${video.twitch_video_id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 9)}`;
-    return { youtubeVideoId: fallbackId, mode: 'preview-simulated' };
+  const stat = fs.statSync(resolvedFilePath);
+  if (stat.size < 1024) {
+    throw new Error(
+      `Локальный файл слишком мал (${stat.size} байт) и не является видеофайлом. Сбросьте статус и скачайте через yt-dlp заново.`
+    );
+  }
+
+  const accessToken = await getValidAccessToken();
+  if (!accessToken) {
+    throw new Error(
+      'YouTube OAuth 2.0 не подключён или токен истёк. Подключите канал во вкладке «Загрузки YouTube».'
+    );
   }
 
   const metadata = {
@@ -417,32 +426,55 @@ export async function uploadVideoToYouTubeIfRealFile(
 
   if (!initRes.ok) {
     const errText = await initRes.text();
-    throw new Error(`YouTube API error (${initRes.status}): ${errText.slice(0, 200)}`);
+    throw new Error(`YouTube API (${initRes.status}): ${errText.slice(0, 240)}`);
   }
 
   const uploadUrl = initRes.headers.get('location');
   if (!uploadUrl) {
-    throw new Error('YouTube API не вернул URL загрузки.');
+    throw new Error('YouTube API не вернул URL для resumable-загрузки.');
   }
 
-  const fileBuffer = fs.readFileSync(resolvedFilePath);
-  const uploadRes = await fetch(uploadUrl, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'video/mp4',
-      'Content-Length': String(fileBuffer.byteLength),
-    },
-    body: fileBuffer,
-  });
+  // Stream upload in 8 MiB chunks (multiple of 256 KiB required by Google Resumable Upload API)
+  const chunkSize = 8 * 1024 * 1024;
+  const fd = fs.openSync(resolvedFilePath, 'r');
+  try {
+    let offset = 0;
+    while (offset < stat.size) {
+      const length = Math.min(chunkSize, stat.size - offset);
+      const buffer = Buffer.allocUnsafe(length);
+      const bytesRead = fs.readSync(fd, buffer, 0, length, offset);
+      const slice = bytesRead === length ? buffer : buffer.subarray(0, bytesRead);
+      const end = offset + bytesRead - 1;
 
-  if (!uploadRes.ok) {
-    const errText = await uploadRes.text();
-    throw new Error(`Ошибка передачи видео на YouTube (${uploadRes.status}): ${errText.slice(0, 200)}`);
+      const putRes = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Content-Length': String(bytesRead),
+          'Content-Range': `bytes ${offset}-${end}/${stat.size}`,
+        },
+        body: slice,
+      });
+
+      if (putRes.status === 308) {
+        offset += bytesRead;
+        continue;
+      }
+
+      if (!putRes.ok) {
+        const errText = await putRes.text();
+        throw new Error(`Ошибка передачи фрагмента на YouTube (${putRes.status}): ${errText.slice(0, 240)}`);
+      }
+
+      const uploaded = (await putRes.json()) as { id?: string };
+      if (!uploaded.id) {
+        throw new Error('YouTube API завершил загрузку, но не вернул ID видео.');
+      }
+      return { youtubeVideoId: uploaded.id };
+    }
+  } finally {
+    fs.closeSync(fd);
   }
 
-  const uploaded = (await uploadRes.json()) as { id?: string };
-  if (!uploaded.id) {
-    throw new Error('YouTube API не вернул ID опубликованного видео.');
-  }
-  return { youtubeVideoId: uploaded.id, mode: 'youtube-api' };
+  throw new Error('Не удалось завершить загрузку файла на YouTube.');
 }

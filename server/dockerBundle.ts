@@ -74,6 +74,7 @@ export function buildDockerBundleFiles(): DockerBundleFile[] {
       STORAGE_BACKEND: \${STORAGE_BACKEND:-local}
       STORAGE_DIR: /data/videos
       RETENTION_DAYS: \${RETENTION_DAYS:-20}
+      DOWNLOAD_QUALITY: \${DOWNLOAD_QUALITY:-best}
     volumes:
       - video_storage:/data/videos
     depends_on:
@@ -556,6 +557,15 @@ STORAGE_DIR = Path(os.getenv("STORAGE_DIR", "/data/videos")).resolve()
 ARCHIVE_FILE = STORAGE_DIR / "download-archive.txt"
 RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "20"))
 DEFAULT_PRIVACY = os.getenv("YOUTUBE_DEFAULT_PRIVACY", "unlisted")
+DOWNLOAD_QUALITY = os.getenv("DOWNLOAD_QUALITY", "best")
+
+QUALITY_FORMAT_MAP = {
+    "1080p": "bv*[height<=1080]+ba/b[height<=1080]/best[height<=1080]/bv*+ba/b",
+    "720p": "bv*[height<=720]+ba/b[height<=720]/best[height<=720]/bv*+ba/b",
+    "480p": "bv*[height<=480]+ba/b[height<=480]/best[height<=480]/bv*+ba/b",
+    "360p": "bv*[height<=360]+ba/b[height<=360]/best[height<=360]/bv*+ba/b",
+    "best": "bv*+ba/b",
+}
 
 app = Celery("twitch_parser", broker=REDIS_URL, backend=REDIS_URL)
 app.conf.beat_schedule = {
@@ -604,12 +614,15 @@ def discover_channel_vods(channel_id: int, twitch_url: str):
 @app.task(queue="download")
 def download_vod(video_id: int, source_url: str, twitch_video_id: str):
     out_template = str(STORAGE_DIR / f"{twitch_video_id}.%(ext)s")
+    fmt = QUALITY_FORMAT_MAP.get(DOWNLOAD_QUALITY, QUALITY_FORMAT_MAP["best"])
     cmd = [
         "yt-dlp",
         "--download-archive",
         str(ARCHIVE_FILE),
         "--merge-output-format",
         "mp4",
+        "-f",
+        fmt,
         "-o",
         out_template,
         source_url,

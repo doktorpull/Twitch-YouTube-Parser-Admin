@@ -14,6 +14,8 @@ export type YouTubePrivacy = 'unlisted' | 'private' | 'public';
 
 export type UploadJobStatus = 'queued' | 'uploading' | 'completed' | 'failed' | 'quota_paused';
 
+export type DownloadQuality = 'best' | '1080p' | '720p' | '480p' | '360p';
+
 export interface AiHighlightClip {
   title: string;
   startTime: string;
@@ -45,6 +47,7 @@ export interface Video {
   status: VideoStatus;
   local_path: string | null;
   file_size_bytes: number;
+  video_resolution: string | null;
   local_file_status: LocalFileStatus;
   downloaded_at: string | null;
   retention_expires_at: string | null;
@@ -76,6 +79,7 @@ export interface UploadJob {
 
 export interface AppSettings {
   ai_clipping_enabled: boolean;
+  download_quality: DownloadQuality;
   poll_interval_default: number;
   max_uploads_per_day: number;
   youtube_default_privacy: YouTubePrivacy;
@@ -136,4 +140,24 @@ export interface YouTubeOAuthInfo {
   channel_id: string | null;
   channel_title: string;
   default_privacy: YouTubePrivacy;
+}
+
+export interface MediaCapabilities {
+  ytDlpInstalled: boolean;
+  ytDlpCommand: string | null;
+  ffmpegInstalled: boolean;
+}
+
+export interface VideoFileInfo {
+  exists_on_disk: boolean;
+  disk_size_bytes: number;
+  db_size_bytes: number;
+  is_playable: boolean;
+  resolution: string | null;
+  fps: number | null;
+  video_codec: string | null;
+  audio_codec: string | null;
+  bitrate_kbps: number | null;
+  stream_url: string | null;
+  warning: string | null;
 }

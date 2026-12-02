@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Save, Shield } from 'lucide-react';
-import type { AppSettings, AuthStatus, YouTubePrivacy } from '../types.ts';
+import type { AppSettings, AuthStatus, DownloadQuality, YouTubePrivacy } from '../types.ts';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -114,6 +114,26 @@ export function SettingsView({ settings, authStatus, onSave }: SettingsViewProps
               <option value="public">Открытое (Public)</option>
             </select>
           </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium text-slate-700 mb-1">
+            Качество видео при скачивании с Twitch (yt-dlp)
+          </label>
+          <select
+            value={form.download_quality || 'best'}
+            onChange={(e) => setForm({ ...form, download_quality: e.target.value as DownloadQuality })}
+            className="w-full sm:w-96 px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-violet-600"
+          >
+            <option value="best">Максимальное (Source / лучшее доступное, обычно 1080p60)</option>
+            <option value="1080p">До 1080p (Full HD)</option>
+            <option value="720p">До 720p (HD — экономия места и быстрая загрузка)</option>
+            <option value="480p">До 480p (SD — компактный размер)</option>
+            <option value="360p">До 360p (Минимальный размер)</option>
+          </select>
+          <p className="text-xs text-slate-500 mt-1">
+            По умолчанию «Максимальное» скачивает исходный поток стрима (~2.5–3.5 ГБ за час при 1080p60). Выбор «До 720p» снижает объём примерно в 2 раза.
+          </p>
         </div>
 
         <div className="pt-2 border-t border-slate-100 space-y-3">
