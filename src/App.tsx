@@ -28,6 +28,7 @@ import type {
   UploadJob,
   Video,
   VideoStatus,
+  YouTubeOAuthInfo,
 } from './types.ts';
 
 type RouteKey = 'overview' | 'channels' | 'videos' | 'uploads' | 'settings' | 'docker';
@@ -86,6 +87,7 @@ export default function App() {
   const [videos, setVideos] = useState<Video[]>([]);
   const [uploads, setUploads] = useState<UploadJob[]>([]);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS_STATE);
+  const [oauthInfo, setOauthInfo] = useState<YouTubeOAuthInfo | null>(null);
   const [dockerFiles, setDockerFiles] = useState<DockerBundleFile[]>([]);
 
   const [loadingData, setLoadingData] = useState(false);
@@ -123,12 +125,13 @@ export default function App() {
   const loadAllData = useCallback(async () => {
     setLoadingData(true);
     try {
-      const [dashRes, chRes, vidRes, upRes, setRes, docRes] = await Promise.all([
+      const [dashRes, chRes, vidRes, upRes, setRes, oauthRes, docRes] = await Promise.all([
         api.getDashboard(),
         api.listChannels(),
         api.listVideos(),
         api.listUploads(),
         api.getSettings(),
+        api.getYouTubeOAuthInfo(),
         api.getDockerFiles(),
       ]);
       setSummary(dashRes);
@@ -136,6 +139,7 @@ export default function App() {
       setVideos(vidRes);
       setUploads(upRes);
       setSettings(setRes);
+      setOauthInfo(oauthRes);
       setDockerFiles(docRes);
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'Ошибка загрузки данных.');
@@ -471,13 +475,13 @@ export default function App() {
               jobs={uploads}
               settings={settings}
               summary={summary}
+              oauthInfo={oauthInfo}
               loading={loadingData}
-              onToggleOAuth={async () => {
-                await api.updateSettings({
-                  youtube_oauth_connected: !settings.youtube_oauth_connected,
-                });
+              onOAuthUpdated={async (message) => {
+                showNotice('info', message);
                 await loadAllData();
               }}
+              onOAuthError={(message) => showNotice('error', message)}
             />
           )}
 

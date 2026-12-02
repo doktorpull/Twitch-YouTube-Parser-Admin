@@ -124,3 +124,16 @@ export interface DockerBundleFile {
   description: string;
   content: string;
 }
+
+export interface YouTubeOAuthInfo {
+  client_configured: boolean;
+  config_source: 'server_env' | 'server_file' | 'unconfigured';
+  project_id: string | null;
+  client_id_masked: string | null;
+  configured_redirect_uris: string[];
+  oauth_connected: boolean;
+  has_refresh_token: boolean;
+  channel_id: string | null;
+  channel_title: string;
+  default_privacy: YouTubePrivacy;
+}

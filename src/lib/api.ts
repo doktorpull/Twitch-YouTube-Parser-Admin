@@ -6,6 +6,7 @@ import type {
   DockerBundleFile,
   UploadJob,
   Video,
+  YouTubeOAuthInfo,
 } from '../types.ts';
 
 let memoryToken: string | null = null;
@@ -121,6 +122,14 @@ export const api = {
     }),
 
   listUploads: () => request<UploadJob[]>('/uploads'),
+
+  getYouTubeOAuthInfo: () => request<YouTubeOAuthInfo>('/youtube/oauth/status'),
+  getYouTubeOAuthUrl: (redirectUri: string) =>
+    request<{ url: string; redirectUri: string }>(
+      `/youtube/oauth/url?redirect_uri=${encodeURIComponent(redirectUri)}`
+    ),
+  disconnectYouTubeOAuth: () =>
+    request<YouTubeOAuthInfo>('/youtube/oauth/disconnect', { method: 'POST' }),
 
   getSettings: () => request<AppSettings>('/settings'),
   updateSettings: (data: Partial<AppSettings>) =>

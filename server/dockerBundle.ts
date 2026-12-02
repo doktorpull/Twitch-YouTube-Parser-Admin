@@ -35,9 +35,11 @@ export function buildDockerBundleFiles(): DockerBundleFile[] {
       STORAGE_DIR: /data/videos
       RETENTION_DAYS: \${RETENTION_DAYS:-20}
       YOUTUBE_DEFAULT_PRIVACY: \${YOUTUBE_DEFAULT_PRIVACY:-unlisted}
+      YOUTUBE_CREDENTIALS_FILE: /run/secrets/youtube_client_secret.json
     volumes:
       - video_storage:/data/videos
       - ./secrets/admin.env:/run/secrets/admin.env:ro
+      - ./secrets/youtube_client_secret.json:/run/secrets/youtube_client_secret.json:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -107,8 +109,10 @@ export function buildDockerBundleFiles(): DockerBundleFile[] {
       STORAGE_BACKEND: \${STORAGE_BACKEND:-local}
       STORAGE_DIR: /data/videos
       YOUTUBE_DEFAULT_PRIVACY: \${YOUTUBE_DEFAULT_PRIVACY:-unlisted}
+      YOUTUBE_CREDENTIALS_FILE: /run/secrets/youtube_client_secret.json
     volumes:
       - video_storage:/data/videos
+      - ./secrets/youtube_client_secret.json:/run/secrets/youtube_client_secret.json:ro
     depends_on:
       - redis
       - postgres
@@ -227,10 +231,10 @@ S3_ENDPOINT=
 S3_ACCESS_KEY=
 S3_SECRET_KEY=
 
-# YouTube Data API v3 (OAuth 2.0)
+# YouTube Data API v3 (OAuth 2.0) — или положите JSON в ./secrets/youtube_client_secret.json
 YOUTUBE_CLIENT_ID=
 YOUTUBE_CLIENT_SECRET=
-YOUTUBE_REDIRECT_URI=http://igrovoikompas.ru/twitch/api/youtube/oauth/callback
+YOUTUBE_REDIRECT_URI=https://igrovoikompas.ru/twitch/api/youtube/oauth/callback
 YOUTUBE_DEFAULT_PRIVACY=unlisted
 
 # Опциональный AI-модуль (профиль Docker Compose: ai)

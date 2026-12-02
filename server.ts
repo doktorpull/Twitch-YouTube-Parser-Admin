@@ -30,7 +30,24 @@ import {
 import { buildDockerBundleFiles, createDockerBundleZip } from './server/dockerBundle.ts';
 import { generateVideoAiPackage } from './server/gemini.ts';
 import { resolveSafeStoragePath, sanitizeString, validateTwitchUrl } from './server/security.ts';
+import {
+  buildYouTubeOAuthUrl,
+  clearStoredYouTubeTokens,
+  exchangeCodeForYouTubeTokens,
+  getYouTubeOAuthPublicInfo,
+  uploadVideoToYouTubeIfRealFile,
+  verifyOAuthState,
+} from './server/youtube.ts';
 import type { VideoStatus, YouTubePrivacy } from './src/types.ts';
+
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -76,6 +93,48 @@ apiRouter.post('/auth/login', (req, res) => {
   const token = signSessionToken(username);
   addLog('info', 'auth', `Администратор ${username} выполнил вход в панель.`);
   res.json({ token, username });
+});
+
+// Public OAuth callback endpoint (validated via HMAC-signed state)
+apiRouter.get(['/youtube/oauth/callback', '/youtube/oauth/callback/'], async (req, res) => {
+  const errorParam = typeof req.query?.error === 'string' ? req.query.error : '';
+  const code = typeof req.query?.code === 'string' ? req.query.code : '';
+  const state = typeof req.query?.state === 'string' ? req.query.state : '';
+
+  if (errorParam) {
+    res.status(400).send(`<html><body style="font-family:sans-serif;padding:24px;"><h3>Авторизация YouTube отменена</h3><p>${escapeHtml(errorParam)}</p></body></html>`);
+    return;
+  }
+
+  try {
+    if (!code || !state) {
+      throw new Error('Отсутствуют параметры code или state.');
+    }
+    const { redirectUri } = verifyOAuthState(state);
+    const result = await exchangeCodeForYouTubeTokens(code, redirectUri);
+
+    const safeTitleJson = JSON.stringify(result.channelTitle);
+    res.send(`<!doctype html>
+<html lang="ru">
+  <head><meta charset="utf-8"><title>YouTube OAuth подключён</title></head>
+  <body style="font-family:sans-serif;padding:24px;color:#0f172a;">
+    <h3>YouTube-канал подключён</h3>
+    <p>Канал: ${escapeHtml(result.channelTitle)}</p>
+    <p>Окно закроется автоматически...</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage({ type: 'YOUTUBE_OAUTH_SUCCESS', channelTitle: ${safeTitleJson} }, '*');
+        window.close();
+      } else {
+        window.location.href = '/twitch/uploads';
+      }
+    </script>
+  </body>
+</html>`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Ошибка OAuth-авторизации';
+    res.status(400).send(`<html><body style="font-family:sans-serif;padding:24px;color:#991b1b;"><h3>Ошибка подключения YouTube</h3><p>${escapeHtml(msg)}</p></body></html>`);
+  }
 });
 
 // Protect all operational endpoints
@@ -297,7 +356,7 @@ apiRouter.patch('/videos/:id', (req, res) => {
   res.json(getVideoById(id));
 });
 
-apiRouter.post('/videos/:id/advance', (req, res) => {
+apiRouter.post('/videos/:id/advance', async (req, res) => {
   const id = Number(req.params.id);
   const video = getVideoById(id);
   if (!video) {
@@ -360,7 +419,28 @@ apiRouter.post('/videos/:id/advance', (req, res) => {
       return;
     }
 
-    const ytId = `yt_${video.twitch_video_id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 9)}`;
+    let ytId = `yt_${video.twitch_video_id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 9)}`;
+    let uploadMode: 'youtube-api' | 'preview-simulated' = 'preview-simulated';
+    if (video.local_path) {
+      try {
+        const resolved = resolveSafeStoragePath(STORAGE_DIR, video.local_path);
+        if (fs.existsSync(resolved)) {
+          const uploadRes = await uploadVideoToYouTubeIfRealFile(video, resolved);
+          ytId = uploadRes.youtubeVideoId;
+          uploadMode = uploadRes.mode;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Ошибка загрузки на YouTube';
+        db.prepare(`UPDATE videos SET status = 'error', error_message = ?, updated_at = ? WHERE id = ?`).run(msg, nowStr, id);
+        addLog('error', 'worker-upload', `Сбой загрузки ${video.twitch_video_id}: ${msg}`);
+        res.status(502).json({ error: msg });
+        return;
+      }
+    }
+
+    const oauthInfo = getYouTubeOAuthPublicInfo();
+    const targetChannelId = oauthInfo.channel_id || 'UC_igrovoikompas_vod';
+
     db.prepare(
       `UPDATE videos
        SET status = 'published', youtube_video_id = ?, youtube_privacy = ?, error_message = NULL, updated_at = ?
@@ -370,9 +450,13 @@ apiRouter.post('/videos/:id/advance', (req, res) => {
     db.prepare(
       `INSERT INTO upload_jobs (video_id, youtube_channel_id, status, quota_consumed, retry_count, scheduled_at, completed_at, created_at)
        VALUES (?, ?, 'completed', 1600, 0, ?, ?, ?)`
-    ).run(id, 'UC_igrovoikompas_vod', nowStr, nowStr, nowStr);
+    ).run(id, targetChannelId, nowStr, nowStr, nowStr);
 
-    addLog('info', 'worker-upload', `Видео ${video.twitch_video_id} опубликовано на YouTube (${ytId}, статус: ${video.youtube_privacy}).`);
+    addLog(
+      'info',
+      'worker-upload',
+      `Видео ${video.twitch_video_id} опубликовано на YouTube (${ytId}, статус: ${video.youtube_privacy}, режим: ${uploadMode}).`
+    );
   }
 
   res.json(getVideoById(id));
@@ -468,6 +552,25 @@ apiRouter.post('/videos/:id/ai-analyze', async (req, res) => {
 
 apiRouter.get('/uploads', (_req, res) => {
   res.json(listUploadJobs());
+});
+
+apiRouter.get('/youtube/oauth/status', (_req, res) => {
+  res.json(getYouTubeOAuthPublicInfo());
+});
+
+apiRouter.get('/youtube/oauth/url', (req, res) => {
+  try {
+    const requestedRedirect = typeof req.query?.redirect_uri === 'string' ? req.query.redirect_uri : undefined;
+    res.json(buildYouTubeOAuthUrl(requestedRedirect));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'OAuth не настроен.' });
+  }
+});
+
+apiRouter.post('/youtube/oauth/disconnect', (_req, res) => {
+  clearStoredYouTubeTokens();
+  addLog('info', 'youtube-oauth', 'OAuth-токены YouTube отключены администратором.');
+  res.json(getYouTubeOAuthPublicInfo());
 });
 
 apiRouter.get('/settings', (_req, res) => {
