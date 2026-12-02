@@ -7,6 +7,7 @@ import type {
   AppSettings,
   Channel,
   DashboardSummary,
+  DownloadQuality,
   LocalFileStatus,
   UploadJob,
   Video,
@@ -50,6 +51,7 @@ db.exec(`
     local_path TEXT,
     file_size_bytes INTEGER NOT NULL DEFAULT 0,
     video_resolution TEXT,
+    download_quality TEXT,
     local_file_status TEXT NOT NULL DEFAULT 'none',
     downloaded_at TEXT,
     retention_expires_at TEXT,
@@ -111,6 +113,9 @@ db.exec(`
 const videoColumns = db.prepare('PRAGMA table_info(videos)').all() as Array<{ name: string }>;
 if (!videoColumns.some((c) => c.name === 'video_resolution')) {
   db.exec('ALTER TABLE videos ADD COLUMN video_resolution TEXT;');
+}
+if (!videoColumns.some((c) => c.name === 'download_quality')) {
+  db.exec('ALTER TABLE videos ADD COLUMN download_quality TEXT;');
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -189,222 +194,138 @@ function seedInitialData(): void {
   if (existingSettings.cnt === 0) {
     updateSettings(DEFAULT_SETTINGS);
   }
+}
 
-  const existingChannels = db.prepare('SELECT COUNT(*) AS cnt FROM channels').get() as { cnt: number };
-  if (existingChannels.cnt > 0) return;
+function purgeDemoSeedData(): void {
+  const alreadyPurged = db
+    .prepare("SELECT value_json FROM settings WHERE key = 'demo_data_purged_v1'")
+    .get() as { value_json: string } | undefined;
+  if (alreadyPurged) return;
 
-  const day = 86_400_000;
-  const hour = 3_600_000;
-
-  const insertChannel = db.prepare(`
-    INSERT INTO channels (twitch_url, name, is_active, poll_interval_minutes, auto_upload, ai_clipping_enabled, last_polled_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const ch1 = insertChannel.run(
+  const demoVideoIds = ['v2319485102', 'v2318011290', 'v2321990441', 'v2322554810', 'v2320102933'];
+  const demoChannelUrls = [
     'https://www.twitch.tv/igrovoikompas_live',
-    'igrovoikompas_live',
-    1,
-    15,
-    1,
-    1,
-    nowIso(-hour),
-    nowIso(-25 * day)
-  ).lastInsertRowid as number;
-
-  const ch2 = insertChannel.run(
     'https://www.twitch.tv/stray_stream',
-    'stray_stream',
-    1,
-    30,
-    1,
-    null,
-    nowIso(-2 * hour),
-    nowIso(-12 * day)
-  ).lastInsertRowid as number;
-
-  const ch3 = insertChannel.run(
     'https://www.twitch.tv/retro_speedruns',
-    'retro_speedruns',
-    0,
-    60,
-    0,
-    0,
-    nowIso(-3 * day),
-    nowIso(-18 * day)
-  ).lastInsertRowid as number;
+  ];
 
-  const insertVideo = db.prepare(`
-    INSERT INTO videos (
-      channel_id, source_url, twitch_video_id, title, duration_seconds, status,
-      local_path, file_size_bytes, local_file_status, downloaded_at, retention_expires_at,
-      local_file_deleted_at, youtube_video_id, youtube_privacy, youtube_title,
-      youtube_description, youtube_tags_json, ai_clips_json, error_message, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  // 1. Published video with local file still present (3 days left until 20-day auto cleanup)
-  const v1 = insertVideo.run(
-    ch1,
-    'https://www.twitch.tv/videos/2319485102',
-    'v2319485102',
-    'Разбор патча 2.1 и прохождение рейда без смертей',
-    7420,
-    'published',
-    'v2319485102.mp4',
-    4_820_410_368,
-    'present',
-    nowIso(-17 * day),
-    nowIso(3 * day),
-    null,
-    'dQw4w9WgXcQ',
-    'unlisted',
-    'Разбор патча 2.1 и полное прохождение рейда — Twitch VOD',
-    'Запись стрима с канала igrovoikompas_live. Автоматический перенос архива.',
-    JSON.stringify(['twitch', 'vod', 'igrovoikompas', 'гайд']),
-    JSON.stringify([]),
-    null,
-    nowIso(-17 * day),
-    nowIso(-17 * day)
-  ).lastInsertRowid as number;
-
-  // Create a lightweight placeholder local file on disk for v1 so manual file deletion actually unlinks a real file
-  const v1Path = resolveSafeStoragePath(STORAGE_DIR, 'v2319485102.mp4');
-  if (!fs.existsSync(v1Path)) {
-    fs.writeFileSync(v1Path, 'TWITCH_VOD_PLACEHOLDER_v2319485102');
+  // Unlink any tiny stub/placeholder files created by earlier versions
+  try {
+    for (const fileName of fs.readdirSync(STORAGE_DIR)) {
+      const full = path.join(STORAGE_DIR, fileName);
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile() && st.size < 1024 && (fileName.endsWith('.mp4') || fileName.endsWith('.part'))) {
+          const head = fs.readFileSync(full, 'utf8').slice(0, 32);
+          if (head.startsWith('TWITCH_VOD_') || demoVideoIds.some((id) => fileName.startsWith(id))) {
+            fs.unlinkSync(full);
+          }
+        }
+      } catch {
+        // ignore individual file errors
+      }
+    }
+  } catch {
+    // ignore STORAGE_DIR read errors
   }
 
-  // 2. Published video whose local file was manually deleted after upload
-  const v2 = insertVideo.run(
-    ch1,
-    'https://www.twitch.tv/videos/2318011290',
-    'v2318011290',
-    'Ночной марафон Elden Ring: все боссы DLC',
-    12940,
-    'published',
-    null,
-    7_912_300_000,
-    'deleted',
-    nowIso(-22 * day),
-    nowIso(-2 * day),
-    nowIso(-2 * day),
-    '9bZkp7q19f0',
-    'unlisted',
-    'Ночной марафон Elden Ring DLC — полная запись стрима',
-    'Архив трансляции.',
-    JSON.stringify(['elden ring', 'twitch vod', 'прохождение']),
-    JSON.stringify([]),
-    null,
-    nowIso(-22 * day),
-    nowIso(-2 * day)
-  ).lastInsertRowid as number;
-
-  // 3. Ready to upload (downloaded 1 day ago, 19 days left)
-  const v3Path = resolveSafeStoragePath(STORAGE_DIR, 'v2321990441.mp4');
-  if (!fs.existsSync(v3Path)) {
-    fs.writeFileSync(v3Path, 'TWITCH_VOD_PLACEHOLDER_v2321990441');
+  for (const vid of demoVideoIds) {
+    db.prepare('DELETE FROM videos WHERE twitch_video_id = ?').run(vid);
+    db.prepare('DELETE FROM download_archive WHERE twitch_video_id = ?').run(vid);
   }
-  const v3 = insertVideo.run(
-    ch2,
-    'https://www.twitch.tv/videos/2321990441',
-    'v2321990441',
-    'Тестируем новую мету в CS2 и общаемся с чатом',
-    5280,
-    'ready_to_upload',
-    'v2321990441.mp4',
-    3_210_980_000,
-    'present',
-    nowIso(-day),
-    nowIso(19 * day),
-    null,
-    null,
-    'unlisted',
-    'Новая мета в CS2 — запись трансляции',
-    'Обсуждение обновлений и матчи на FACEIT.',
-    JSON.stringify(['cs2', 'faceit', 'twitch']),
-    JSON.stringify([
-      {
-        title: 'Клатч 1 в 4 на Mirage',
-        startTime: '00:18:10',
-        endTime: '00:19:45',
-        reason: 'Резкий всплеск сообщений в чате и серия фрагов',
-        ffmpegCommand: 'ffmpeg -ss 00:18:10 -to 00:19:45 -i v2321990441.mp4 -c copy clip_1.mp4',
-      },
-    ]),
-    null,
-    nowIso(-day),
-    nowIso(-4 * hour)
-  ).lastInsertRowid as number;
 
-  // 4. Discovered one-off VOD waiting in queue
-  insertVideo.run(
-    null,
-    'https://www.twitch.tv/videos/2322554810',
-    'v2322554810',
-    'Интервью с разработчиками инди-шутера (разовая ссылка)',
-    3150,
-    'discovered',
-    null,
-    0,
-    'none',
-    null,
-    null,
-    null,
-    null,
-    'unlisted',
-    null,
-    null,
-    JSON.stringify([]),
-    JSON.stringify([]),
-    null,
-    nowIso(-3 * hour),
-    nowIso(-3 * hour)
-  );
+  // Also remove old stub records with fake yt_... IDs if they have no real file
+  const stubVideos = db
+    .prepare("SELECT id, twitch_video_id, local_path FROM videos WHERE youtube_video_id LIKE 'yt_%'")
+    .all() as Array<{ id: number; twitch_video_id: string; local_path: string | null }>;
+  for (const row of stubVideos) {
+    if (row.local_path) {
+      try {
+        const p = resolveSafeStoragePath(STORAGE_DIR, row.local_path);
+        if (fs.existsSync(p) && fs.statSync(p).size < 1024) {
+          fs.unlinkSync(p);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    db.prepare('DELETE FROM videos WHERE id = ?').run(row.id);
+    db.prepare('DELETE FROM download_archive WHERE twitch_video_id = ?').run(row.twitch_video_id);
+  }
 
-  // 5. Error state example (retryable)
-  insertVideo.run(
-    ch3,
-    'https://www.twitch.tv/videos/2320102933',
-    'v2320102933',
-    'Спидран Half-Life 2 Any% — попытка мирового рекорда',
-    4120,
-    'error',
-    null,
-    0,
-    'none',
-    null,
-    null,
-    null,
-    null,
-    'unlisted',
-    null,
-    null,
-    JSON.stringify([]),
-    JSON.stringify([]),
-    'yt-dlp: HTTP Error 403 при получении HLS-сегмента, требуется повтор',
-    nowIso(-6 * hour),
-    nowIso(-5 * hour)
-  );
+  for (const url of demoChannelUrls) {
+    db.prepare(
+      `DELETE FROM channels
+       WHERE twitch_url = ?
+         AND NOT EXISTS (SELECT 1 FROM videos v WHERE v.channel_id = channels.id)`
+    ).run(url);
+  }
 
-  const insertArchive = db.prepare('INSERT OR IGNORE INTO download_archive (twitch_video_id, source_url, recorded_at) VALUES (?, ?, ?)');
-  insertArchive.run('v2319485102', 'https://www.twitch.tv/videos/2319485102', nowIso(-17 * day));
-  insertArchive.run('v2318011290', 'https://www.twitch.tv/videos/2318011290', nowIso(-22 * day));
-  insertArchive.run('v2321990441', 'https://www.twitch.tv/videos/2321990441', nowIso(-day));
+  // Remove orphaned upload_jobs and initial fake seed logs
+  db.prepare('DELETE FROM upload_jobs WHERE video_id NOT IN (SELECT id FROM videos)').run();
+  db.prepare(
+    `DELETE FROM activity_logs
+     WHERE message LIKE '%igrovoikompas_live%'
+        OR message LIKE '%v2318011290%'
+        OR message LIKE '%v2320102933%'`
+  ).run();
 
-  const insertJob = db.prepare(`
-    INSERT INTO upload_jobs (video_id, youtube_channel_id, status, quota_consumed, retry_count, error_message, scheduled_at, completed_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  insertJob.run(v1, 'UC_igrovoikompas_vod', 'completed', 1600, 0, null, nowIso(-17 * day), nowIso(-17 * day), nowIso(-17 * day));
-  insertJob.run(v2, 'UC_igrovoikompas_vod', 'completed', 1600, 0, null, nowIso(-22 * day), nowIso(-22 * day), nowIso(-22 * day));
-  insertJob.run(v3, 'UC_igrovoikompas_vod', 'queued', 0, 0, null, nowIso(hour), null, nowIso(-2 * hour));
+  db.prepare(
+    `INSERT INTO settings (key, value_json, updated_at)
+     VALUES ('demo_data_purged_v1', 'true', ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+  ).run(nowIso());
+}
 
-  addLog('info', 'worker-discovery', 'Проверка канала igrovoikompas_live через yt-dlp --flat-playlist завершена (новых VOD: 0).');
-  addLog('info', 'worker-cleanup', 'Автоочистка (TTL 20 дн.): удалён локальный файл для v2318011290 (7.37 ГБ освобождено).');
-  addLog('warning', 'worker-download', 'Ошибка сегмента при загрузке v2320102933 — задача переведена в статус error.');
+export function clearTemporaryTables(): {
+  deletedVideos: number;
+  deletedJobs: number;
+  deletedLogs: number;
+  deletedFiles: number;
+} {
+  const videosToRemove = db
+    .prepare("SELECT id, local_path FROM videos WHERE status NOT IN ('downloading', 'uploading')")
+    .all() as Array<{ id: number; local_path: string | null }>;
+
+  let deletedFiles = 0;
+  for (const row of videosToRemove) {
+    if (row.local_path) {
+      try {
+        const fullPath = resolveSafeStoragePath(STORAGE_DIR, row.local_path);
+        if (fs.existsSync(fullPath)) {
+          fs.unlinkSync(fullPath);
+          deletedFiles += 1;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const vidRes = db.prepare("DELETE FROM videos WHERE status NOT IN ('downloading', 'uploading')").run();
+  const jobRes = db.prepare('DELETE FROM upload_jobs WHERE video_id NOT IN (SELECT id FROM videos)').run();
+  const logRes = db.prepare('DELETE FROM activity_logs').run();
+  db.prepare('DELETE FROM download_archive').run();
+
+  try {
+    const archiveTxt = resolveSafeStoragePath(STORAGE_DIR, 'download-archive.txt');
+    if (fs.existsSync(archiveTxt)) {
+      fs.unlinkSync(archiveTxt);
+    }
+  } catch {
+    // ignore
+  }
+
+  return {
+    deletedVideos: Number(vidRes.changes || 0),
+    deletedJobs: Number(jobRes.changes || 0),
+    deletedLogs: Number(logRes.changes || 0),
+    deletedFiles,
+  };
 }
 
 seedInitialData();
+purgeDemoSeedData();
 
 export function runRetentionCleanup(): { deletedCount: number; freedBytes: number } {
   const now = nowIso();
@@ -508,6 +429,7 @@ function mapVideoRow(row: Record<string, unknown>): Video {
     local_path: row.local_path ? String(row.local_path) : null,
     file_size_bytes: Number(row.file_size_bytes || 0),
     video_resolution: row.video_resolution ? String(row.video_resolution) : null,
+    download_quality: row.download_quality ? (String(row.download_quality) as DownloadQuality) : null,
     local_file_status: String(row.local_file_status || 'none') as LocalFileStatus,
     downloaded_at: row.downloaded_at ? String(row.downloaded_at) : null,
     retention_expires_at: row.retention_expires_at ? String(row.retention_expires_at) : null,

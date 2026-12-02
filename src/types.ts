@@ -48,6 +48,7 @@ export interface Video {
   local_path: string | null;
   file_size_bytes: number;
   video_resolution: string | null;
+  download_quality: DownloadQuality | null;
   local_file_status: LocalFileStatus;
   downloaded_at: string | null;
   retention_expires_at: string | null;
@@ -159,5 +160,31 @@ export interface VideoFileInfo {
   audio_codec: string | null;
   bitrate_kbps: number | null;
   stream_url: string | null;
+  warning: string | null;
+}
+
+export interface DiskSpaceInfo {
+  free_bytes: number;
+  total_bytes: number;
+  storage_used_bytes: number;
+}
+
+export interface VideoEstimateOption {
+  quality: DownloadQuality;
+  label: string;
+  resolution_label: string | null;
+  estimated_bytes: number | null;
+  fits_on_disk: boolean | null;
+  is_exact: boolean;
+}
+
+export interface VideoEstimateResponse {
+  normalized_url: string;
+  twitch_video_id: string;
+  title: string | null;
+  duration_seconds: number | null;
+  yt_dlp_available: boolean;
+  disk: DiskSpaceInfo;
+  estimates: VideoEstimateOption[];
   warning: string | null;
 }

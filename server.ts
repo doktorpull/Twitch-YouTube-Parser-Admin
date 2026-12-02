@@ -16,6 +16,7 @@ import {
 } from './server/auth.ts';
 import {
   addLog,
+  clearTemporaryTables,
   db,
   deleteLocalVideoFile,
   getChannelById,
@@ -32,11 +33,14 @@ import {
 import { buildDockerBundleFiles, createDockerBundleZip } from './server/dockerBundle.ts';
 import { generateVideoAiPackage } from './server/gemini.ts';
 import {
+  estimateTwitchVideoSizes,
+  getDiskSpaceInfo,
   getMediaCapabilities,
   probeLocalMediaFile,
   probeTwitchVideoMetadata,
   resolveYtDlp,
   startRealDownloadJob,
+  stopDownloadJob,
 } from './server/media.ts';
 import { resolveSafeStoragePath, sanitizeString, validateTwitchUrl } from './server/security.ts';
 import {
@@ -238,6 +242,10 @@ apiRouter.use(requireAdmin);
 
 apiRouter.get('/system/capabilities', async (_req, res) => {
   res.json(await getMediaCapabilities());
+});
+
+apiRouter.get('/system/disk', (_req, res) => {
+  res.json(getDiskSpaceInfo());
 });
 
 apiRouter.get('/videos/:id/file-info', async (req, res) => {
@@ -503,6 +511,17 @@ apiRouter.get('/videos', (_req, res) => {
   res.json(listVideos());
 });
 
+apiRouter.post('/videos/estimate', async (req, res) => {
+  try {
+    const sourceUrl = String(req.body?.source_url || '');
+    const estimate = await estimateTwitchVideoSizes(sourceUrl);
+    res.json(estimate);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Не удалось рассчитать размер видео.';
+    res.status(400).json({ error: msg });
+  }
+});
+
 apiRouter.post('/videos', async (req, res) => {
   try {
     const parsed = validateTwitchUrl(String(req.body?.source_url || ''));
@@ -525,20 +544,25 @@ apiRouter.post('/videos', async (req, res) => {
     }
     duration = Math.max(0, Math.round(duration));
 
+    const settings = getSettings();
     const privacy = (['unlisted', 'private', 'public'].includes(String(req.body?.youtube_privacy))
       ? String(req.body.youtube_privacy)
-      : getSettings().youtube_default_privacy) as YouTubePrivacy;
+      : settings.youtube_default_privacy) as YouTubePrivacy;
+    const allowedQualities: DownloadQuality[] = ['best', '1080p', '720p', '480p', '360p'];
+    const downloadQuality = allowedQualities.includes(req.body?.download_quality)
+      ? (req.body.download_quality as DownloadQuality)
+      : settings.download_quality || 'best';
     const now = new Date().toISOString();
 
     const result = db
       .prepare(
-        `INSERT INTO videos (channel_id, source_url, twitch_video_id, title, duration_seconds, status, youtube_privacy, created_at, updated_at)
-         VALUES (NULL, ?, ?, ?, ?, 'discovered', ?, ?, ?)`
+        `INSERT INTO videos (channel_id, source_url, twitch_video_id, title, duration_seconds, status, download_quality, youtube_privacy, created_at, updated_at)
+         VALUES (NULL, ?, ?, ?, ?, 'discovered', ?, ?, ?, ?)`
       )
-      .run(parsed.normalizedUrl, parsed.twitchVideoId, title, duration, privacy, now, now);
+      .run(parsed.normalizedUrl, parsed.twitchVideoId, title, duration, downloadQuality, privacy, now, now);
 
     const created = getVideoById(Number(result.lastInsertRowid));
-    addLog('info', 'videos', `Добавлена разовая ссылка ${parsed.twitchVideoId} (${title}).`);
+    addLog('info', 'videos', `Добавлена разовая ссылка ${parsed.twitchVideoId} (${title}, качество: ${downloadQuality}).`);
     res.status(201).json(created);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Ошибка добавления видео.';
@@ -562,12 +586,16 @@ apiRouter.patch('/videos/:id', (req, res) => {
   const nextPrivacy = (['unlisted', 'private', 'public'].includes(String(req.body?.youtube_privacy))
     ? String(req.body.youtube_privacy)
     : existing.youtube_privacy) as YouTubePrivacy;
+  const allowedQualities: DownloadQuality[] = ['best', '1080p', '720p', '480p', '360p'];
+  const nextQuality = allowedQualities.includes(req.body?.download_quality)
+    ? (req.body.download_quality as DownloadQuality)
+    : existing.download_quality;
 
   db.prepare(
     `UPDATE videos
-     SET youtube_title = ?, youtube_description = ?, youtube_tags_json = ?, youtube_privacy = ?, updated_at = ?
+     SET youtube_title = ?, youtube_description = ?, youtube_tags_json = ?, youtube_privacy = ?, download_quality = ?, updated_at = ?
      WHERE id = ?`
-  ).run(nextTitle, nextDesc, JSON.stringify(nextTags), nextPrivacy, new Date().toISOString(), id);
+  ).run(nextTitle, nextDesc, JSON.stringify(nextTags), nextPrivacy, nextQuality, new Date().toISOString(), id);
 
   res.json(getVideoById(id));
 });
@@ -685,6 +713,17 @@ apiRouter.post('/videos/:id/advance', async (req, res) => {
   }
 
   res.json(getVideoById(id));
+});
+
+apiRouter.post('/videos/:id/cancel-download', (req, res) => {
+  const id = Number(req.params.id);
+  const video = getVideoById(id);
+  if (!video) {
+    res.status(404).json({ error: 'Видео не найдено.' });
+    return;
+  }
+  const updated = stopDownloadJob(id);
+  res.json(updated);
 });
 
 apiRouter.post('/videos/:id/retry', (req, res) => {
@@ -855,6 +894,11 @@ apiRouter.put('/settings', (req, res) => {
 
 apiRouter.post('/maintenance/cleanup-expired', (_req, res) => {
   const result = runRetentionCleanup();
+  res.json(result);
+});
+
+apiRouter.post('/maintenance/clear-temporary', (_req, res) => {
+  const result = clearTemporaryTables();
   res.json(result);
 });
 

@@ -15,6 +15,7 @@ import {
   Scissors,
   Search,
   Sparkles,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -30,8 +31,11 @@ import {
 import type {
   AppSettings,
   Channel,
+  DiskSpaceInfo,
+  DownloadQuality,
   MediaCapabilities,
   Video,
+  VideoEstimateResponse,
   VideoFileInfo,
   VideoStatus,
   YouTubePrivacy,
@@ -45,8 +49,15 @@ interface VideosViewProps {
   statusFilter: VideoStatus | 'all';
   onStatusFilterChange: (next: VideoStatus | 'all') => void;
   loading: boolean;
-  onCreateVideo: (data: { source_url: string; title?: string; youtube_privacy?: string }) => Promise<void>;
+  onCreateVideo: (data: {
+    source_url: string;
+    title?: string;
+    youtube_privacy?: string;
+    download_quality?: DownloadQuality;
+    duration_seconds?: number;
+  }) => Promise<void>;
   onAdvanceVideo: (id: number) => Promise<void>;
+  onCancelDownload: (id: number) => Promise<void>;
   onRetryVideo: (id: number) => Promise<void>;
   onDeleteLocalFile: (id: number) => Promise<void>;
   onDeleteVideo: (id: number) => Promise<void>;
@@ -73,6 +84,7 @@ export function VideosView({
   loading,
   onCreateVideo,
   onAdvanceVideo,
+  onCancelDownload,
   onRetryVideo,
   onDeleteLocalFile,
   onDeleteVideo,
@@ -84,6 +96,11 @@ export function VideosView({
   const [sourceUrl, setSourceUrl] = useState('');
   const [newTitle, setNewTitle] = useState('');
   const [newPrivacy, setNewPrivacy] = useState<YouTubePrivacy>(settings.youtube_default_privacy);
+  const [newQuality, setNewQuality] = useState<DownloadQuality>(settings.download_quality || 'best');
+  const [diskInfo, setDiskInfo] = useState<DiskSpaceInfo | null>(null);
+  const [estimate, setEstimate] = useState<VideoEstimateResponse | null>(null);
+  const [estimating, setEstimating] = useState(false);
+  const [estimateError, setEstimateError] = useState<string | null>(null);
   const [addError, setAddError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -125,7 +142,7 @@ export function VideosView({
     return () => {
       cancelled = true;
     };
-  }, [selectedVideo?.id, selectedVideo?.local_file_status, selectedVideo?.updated_at]);
+  }, [selectedVideo?.id, selectedVideo?.local_file_status]);
 
   const filteredVideos = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -147,6 +164,51 @@ export function VideosView({
     return ch.ai_clipping_enabled;
   }
 
+  function openAddModal() {
+    setNewPrivacy(settings.youtube_default_privacy);
+    setNewQuality(settings.download_quality || 'best');
+    setEstimate(null);
+    setEstimateError(null);
+    setAddError(null);
+    setAddModalOpen(true);
+    api
+      .getDiskInfo()
+      .then((d) => setDiskInfo(d))
+      .catch(() => setDiskInfo(null));
+  }
+
+  async function runEstimate(urlToCheck: string) {
+    const trimmed = urlToCheck.trim();
+    if (!trimmed) return;
+    setEstimating(true);
+    setEstimateError(null);
+    try {
+      const res = await api.estimateVideo(trimmed);
+      setEstimate(res);
+      setDiskInfo(res.disk);
+      if (!newTitle.trim() && res.title) {
+        setNewTitle(res.title);
+      }
+    } catch (err) {
+      setEstimate(null);
+      setEstimateError(err instanceof Error ? err.message : 'Не удалось рассчитать размер видео.');
+    } finally {
+      setEstimating(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!addModalOpen) return;
+    const trimmed = sourceUrl.trim();
+    if (!/^https?:\/\/(www\.|m\.)?(twitch\.tv\/videos\/\d+|clips\.twitch\.tv\/[a-zA-Z0-9_-]+)/i.test(trimmed)) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      void runEstimate(trimmed);
+    }, 550);
+    return () => clearTimeout(timer);
+  }, [sourceUrl, addModalOpen]);
+
   async function handleAddVideo(e: FormEvent) {
     e.preventDefault();
     setAddError(null);
@@ -156,14 +218,26 @@ export function VideosView({
         source_url: sourceUrl,
         title: newTitle.trim() || undefined,
         youtube_privacy: newPrivacy,
+        download_quality: newQuality,
+        duration_seconds: estimate?.duration_seconds || undefined,
       });
       setSourceUrl('');
       setNewTitle('');
+      setEstimate(null);
       setAddModalOpen(false);
     } catch (err) {
       setAddError(err instanceof Error ? err.message : 'Ошибка добавления ссылки.');
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleCancelDownload(id: number) {
+    setBusyVideoId(id);
+    try {
+      await onCancelDownload(id);
+    } finally {
+      setBusyVideoId(null);
     }
   }
 
@@ -248,7 +322,7 @@ export function VideosView({
 
           <button
             type="button"
-            onClick={() => setAddModalOpen(true)}
+            onClick={openAddModal}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-violet-700 hover:bg-violet-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -270,7 +344,7 @@ export function VideosView({
             <p className="text-sm text-slate-600 mb-3">По выбранному фильтру видео не найдено.</p>
             <button
               type="button"
-              onClick={() => setAddModalOpen(true)}
+              onClick={openAddModal}
               className="px-4 py-2 text-xs font-medium text-white bg-violet-700 hover:bg-violet-800 rounded-lg cursor-pointer"
             >
               Добавить ссылку на VOD или клип
@@ -371,6 +445,18 @@ export function VideosView({
                             >
                               <span>{stepLabel}</span>
                               <ArrowRight className="w-3 h-3" />
+                            </button>
+                          )}
+                          {v.status === 'downloading' && (
+                            <button
+                              type="button"
+                              disabled={busyVideoId === v.id}
+                              onClick={() => handleCancelDownload(v.id)}
+                              title="Остановить скачивание и удалить временные фрагменты"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-md cursor-pointer disabled:opacity-50"
+                            >
+                              <Square className="w-3 h-3" />
+                              <span>Остановить</span>
                             </button>
                           )}
                           {v.status === 'error' && (
@@ -631,6 +717,27 @@ export function VideosView({
                   </select>
                 </div>
 
+                {selectedVideo.status === 'discovered' && (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Разрешение скачивания с Twitch
+                    </label>
+                    <select
+                      value={selectedVideo.download_quality || settings.download_quality || 'best'}
+                      onChange={(e) =>
+                        onUpdateVideo(selectedVideo.id, { download_quality: e.target.value as DownloadQuality })
+                      }
+                      className="w-full px-3 py-1.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-violet-600"
+                    >
+                      <option value="best">Максимальное (Source / лучшее доступное)</option>
+                      <option value="1080p">До 1080p (Full HD)</option>
+                      <option value="720p">До 720p (HD)</option>
+                      <option value="480p">До 480p (SD)</option>
+                      <option value="360p">До 360p</option>
+                    </select>
+                  </div>
+                )}
+
                 {selectedVideo.youtube_description && (
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">Описание</label>
@@ -718,16 +825,28 @@ export function VideosView({
                   )}
               </div>
 
-              {nextActionLabel(selectedVideo.status) && (
+              {selectedVideo.status === 'downloading' ? (
                 <button
                   type="button"
                   disabled={busyVideoId === selectedVideo.id}
-                  onClick={() => handleAdvance(selectedVideo.id)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-violet-700 hover:bg-violet-800 rounded-lg cursor-pointer disabled:opacity-50"
+                  onClick={() => handleCancelDownload(selectedVideo.id)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer disabled:opacity-50"
                 >
-                  <span>{nextActionLabel(selectedVideo.status)}</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
+                  <Square className="w-3.5 h-3.5" />
+                  <span>Остановить скачивание</span>
                 </button>
+              ) : (
+                nextActionLabel(selectedVideo.status) && (
+                  <button
+                    type="button"
+                    disabled={busyVideoId === selectedVideo.id}
+                    onClick={() => handleAdvance(selectedVideo.id)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-violet-700 hover:bg-violet-800 rounded-lg cursor-pointer disabled:opacity-50"
+                  >
+                    <span>{nextActionLabel(selectedVideo.status)}</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                )
               )}
             </div>
           </div>
@@ -736,7 +855,7 @@ export function VideosView({
 
       {addModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/40 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6">
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-white border border-slate-200 rounded-xl p-6">
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-base font-semibold text-slate-900">Добавить разовую ссылку Twitch</h3>
               <button
@@ -751,14 +870,152 @@ export function VideosView({
             <form onSubmit={handleAddVideo} className="space-y-4">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Ссылка на VOD или клип</label>
-                <input
-                  type="url"
-                  required
-                  value={sourceUrl}
-                  onChange={(e) => setSourceUrl(e.target.value)}
-                  placeholder="https://www.twitch.tv/videos/2322554810"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-violet-600"
-                />
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    required
+                    value={sourceUrl}
+                    onChange={(e) => setSourceUrl(e.target.value)}
+                    placeholder="https://www.twitch.tv/videos/2322554810"
+                    className="flex-1 min-w-0 px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-violet-600"
+                  />
+                  <button
+                    type="button"
+                    disabled={estimating || !sourceUrl.trim()}
+                    onClick={() => void runEstimate(sourceUrl)}
+                    className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {estimating ? 'Расчёт...' : 'Проверить'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Disk capacity & estimated size panel */}
+              <div className="border border-slate-200 rounded-lg p-3.5 bg-slate-50 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-slate-700 flex items-center gap-1.5">
+                    <HardDrive className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Место на диске сервера</span>
+                  </span>
+                  <span className="font-mono text-slate-900 tabular-nums">
+                    {diskInfo
+                      ? `Свободно ${formatBytes(diskInfo.free_bytes)}${diskInfo.total_bytes > 0 ? ` из ${formatBytes(diskInfo.total_bytes)}` : ''}`
+                      : 'Проверка...'}
+                  </span>
+                </div>
+
+                {estimating && (
+                  <div className="text-xs text-slate-500">
+                    Запрос доступных разрешений и расчёт размера файла с Twitch...
+                  </div>
+                )}
+
+                {estimateError && (
+                  <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded px-2.5 py-2">
+                    {estimateError}
+                  </div>
+                )}
+
+                {estimate?.warning && (
+                  <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                    {estimate.warning}
+                  </div>
+                )}
+
+                {estimate && (
+                  <div className="text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200">
+                    <span className="truncate max-w-[300px] font-medium text-slate-800">
+                      {estimate.title || estimate.twitch_video_id}
+                    </span>
+                    <span className="font-mono text-slate-500">
+                      {estimate.duration_seconds ? formatDuration(estimate.duration_seconds) : 'Длительность неизвестна'}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Разрешение скачивания с Twitch
+                </label>
+                <div className="space-y-1.5">
+                  {(
+                    estimate?.estimates || [
+                      { quality: 'best' as DownloadQuality, label: 'Максимальное (Source)', resolution_label: 'Source', estimated_bytes: null, fits_on_disk: null, is_exact: false },
+                      { quality: '1080p' as DownloadQuality, label: 'До 1080p (Full HD)', resolution_label: '1080p', estimated_bytes: null, fits_on_disk: null, is_exact: false },
+                      { quality: '720p' as DownloadQuality, label: 'До 720p (HD)', resolution_label: '720p', estimated_bytes: null, fits_on_disk: null, is_exact: false },
+                      { quality: '480p' as DownloadQuality, label: 'До 480p (SD)', resolution_label: '480p', estimated_bytes: null, fits_on_disk: null, is_exact: false },
+                      { quality: '360p' as DownloadQuality, label: 'До 360p', resolution_label: '360p', estimated_bytes: null, fits_on_disk: null, is_exact: false },
+                    ]
+                  ).map((opt) => {
+                    const selected = newQuality === opt.quality;
+                    const doesNotFit = opt.fits_on_disk === false;
+                    return (
+                      <label
+                        key={opt.quality}
+                        className={`flex items-center justify-between gap-3 px-3 py-2 rounded-lg border text-xs cursor-pointer transition-colors ${
+                          selected
+                            ? doesNotFit
+                              ? 'border-red-400 bg-red-50/70'
+                              : 'border-violet-600 bg-violet-50/60'
+                            : 'border-slate-200 bg-white hover:bg-slate-50'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="radio"
+                            name="download_quality"
+                            value={opt.quality}
+                            checked={selected}
+                            onChange={() => setNewQuality(opt.quality)}
+                            className="text-violet-700 focus:ring-violet-600"
+                          />
+                          <span className="font-medium text-slate-900">{opt.label}</span>
+                          {opt.resolution_label && (
+                            <span className="font-mono text-[11px] text-slate-500">({opt.resolution_label})</span>
+                          )}
+                        </span>
+                        <span className="flex items-center gap-2 shrink-0 font-mono tabular-nums">
+                          {opt.estimated_bytes !== null ? (
+                            <>
+                              <span className="text-slate-800">
+                                {opt.is_exact ? '' : '~'}
+                                {formatBytes(opt.estimated_bytes)}
+                              </span>
+                              {opt.fits_on_disk === true && (
+                                <span className="text-[11px] text-emerald-700 font-sans font-medium">Влезет</span>
+                              )}
+                              {opt.fits_on_disk === false && (
+                                <span className="text-[11px] text-red-700 font-sans font-medium">Не хватит места</span>
+                              )}
+                            </>
+                          ) : (
+                            <span className="text-slate-400 font-sans">—</span>
+                          )}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+
+                {(() => {
+                  const chosen = estimate?.estimates.find((item) => item.quality === newQuality);
+                  if (!chosen || chosen.estimated_bytes === null || !diskInfo) return null;
+                  if (chosen.fits_on_disk === false) {
+                    return (
+                      <div className="mt-2.5 p-2.5 text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg leading-relaxed">
+                        Файл (~{formatBytes(chosen.estimated_bytes)}) не поместится на диск (свободно {formatBytes(diskInfo.free_bytes)}).
+                        Выберите разрешение ниже (например, 720p или 480p) либо освободите место на сервере перед скачиванием.
+                      </div>
+                    );
+                  }
+                  const remain = Math.max(0, diskInfo.free_bytes - chosen.estimated_bytes);
+                  return (
+                    <div className="mt-2.5 p-2.5 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg">
+                      Места достаточно: после скачивания (~{formatBytes(chosen.estimated_bytes)}) останется около {formatBytes(remain)}.
+                    </div>
+                  );
+                })()}
               </div>
 
               <div>

@@ -1,16 +1,19 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Save, Shield } from 'lucide-react';
+import { Save, Shield, Trash2 } from 'lucide-react';
 import type { AppSettings, AuthStatus, DownloadQuality, YouTubePrivacy } from '../types.ts';
 
 interface SettingsViewProps {
   settings: AppSettings;
   authStatus: AuthStatus;
   onSave: (next: Partial<AppSettings>) => Promise<void>;
+  onClearTemporary: () => Promise<void>;
 }
 
-export function SettingsView({ settings, authStatus, onSave }: SettingsViewProps) {
+export function SettingsView({ settings, authStatus, onSave, onClearTemporary }: SettingsViewProps) {
   const [form, setForm] = useState<AppSettings>(settings);
   const [saving, setSaving] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
 
   useEffect(() => {
     setForm(settings);
@@ -187,6 +190,53 @@ export function SettingsView({ settings, authStatus, onSave }: SettingsViewProps
           <code className="font-mono text-slate-900">./secrets/admin.env</code> с правами <code className="font-mono">0600</code>{' '}
           (вне директории статики и заблокированы правилами Nginx).
         </p>
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-lg p-6 space-y-3">
+        <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+          <Trash2 className="w-4 h-4 text-slate-500" />
+          <span>Очистка таблиц и временных данных</span>
+        </div>
+        <p className="text-xs text-slate-600 leading-relaxed">
+          Удаляет записи видео, историю загрузок на YouTube, кэш <code className="font-mono">download_archive</code>,
+          журнал событий и временные файлы на диске (активные загрузки, каналы Twitch, настройки и OAuth YouTube сохраняются).
+        </p>
+        {!confirmClear ? (
+          <button
+            type="button"
+            onClick={() => setConfirmClear(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Очистить таблицы и временные файлы</span>
+          </button>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={clearing}
+              onClick={async () => {
+                setClearing(true);
+                try {
+                  await onClearTemporary();
+                  setConfirmClear(false);
+                } finally {
+                  setClearing(false);
+                }
+              }}
+              className="px-3.5 py-2 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer disabled:opacity-50"
+            >
+              {clearing ? 'Очистка...' : 'Подтвердить полную очистку'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmClear(false)}
+              className="px-3.5 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded-lg cursor-pointer"
+            >
+              Отмена
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="flex justify-end">

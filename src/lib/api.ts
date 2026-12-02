@@ -3,10 +3,13 @@ import type {
   AuthStatus,
   Channel,
   DashboardSummary,
+  DiskSpaceInfo,
   DockerBundleFile,
+  DownloadQuality,
   MediaCapabilities,
   UploadJob,
   Video,
+  VideoEstimateResponse,
   VideoFileInfo,
   YouTubeOAuthInfo,
 } from '../types.ts';
@@ -92,7 +95,18 @@ export const api = {
     ),
 
   listVideos: () => request<Video[]>('/videos'),
-  createVideo: (data: { source_url: string; title?: string; youtube_privacy?: string }) =>
+  estimateVideo: (source_url: string) =>
+    request<VideoEstimateResponse>('/videos/estimate', {
+      method: 'POST',
+      body: JSON.stringify({ source_url }),
+    }),
+  createVideo: (data: {
+    source_url: string;
+    title?: string;
+    youtube_privacy?: string;
+    download_quality?: DownloadQuality;
+    duration_seconds?: number;
+  }) =>
     request<Video>('/videos', {
       method: 'POST',
       body: JSON.stringify(data),
@@ -104,6 +118,10 @@ export const api = {
     }),
   advanceVideo: (id: number) =>
     request<Video>(`/videos/${id}/advance`, {
+      method: 'POST',
+    }),
+  cancelDownload: (id: number) =>
+    request<Video>(`/videos/${id}/cancel-download`, {
       method: 'POST',
     }),
   retryVideo: (id: number) =>
@@ -135,6 +153,7 @@ export const api = {
     request<YouTubeOAuthInfo>('/youtube/oauth/disconnect', { method: 'POST' }),
 
   getSystemCapabilities: () => request<MediaCapabilities>('/system/capabilities'),
+  getDiskInfo: () => request<DiskSpaceInfo>('/system/disk'),
 
   getSettings: () => request<AppSettings>('/settings'),
   updateSettings: (data: Partial<AppSettings>) =>
@@ -147,6 +166,11 @@ export const api = {
     request<{ deletedCount: number; freedBytes: number }>('/maintenance/cleanup-expired', {
       method: 'POST',
     }),
+  clearTemporaryTables: () =>
+    request<{ deletedVideos: number; deletedJobs: number; deletedLogs: number; deletedFiles: number }>(
+      '/maintenance/clear-temporary',
+      { method: 'POST' }
+    ),
 
   getDockerFiles: () => request<DockerBundleFile[]>('/docker-bundle/files'),
 

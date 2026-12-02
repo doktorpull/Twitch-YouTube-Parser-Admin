@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Container,
   Film,
@@ -94,6 +94,8 @@ export default function App() {
   const [dockerFiles, setDockerFiles] = useState<DockerBundleFile[]>([]);
 
   const [loadingData, setLoadingData] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const hasLoadedOnceRef = useRef(false);
   const [cleanupBusy, setCleanupBusy] = useState(false);
   const [videoStatusFilter, setVideoStatusFilter] = useState<VideoStatus | 'all'>('all');
   const [notice, setNotice] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
@@ -125,42 +127,71 @@ export default function App() {
     }
   }, []);
 
-  const loadAllData = useCallback(async () => {
-    setLoadingData(true);
+  const loadAllData = useCallback(
+    async (options: { silent?: boolean } = {}) => {
+      const showSkeleton = !options.silent && !hasLoadedOnceRef.current;
+      if (showSkeleton) {
+        setLoadingData(true);
+      } else if (!options.silent) {
+        setRefreshing(true);
+      }
+
+      try {
+        const [dashRes, chRes, vidRes, upRes, setRes, oauthRes, capRes, docRes] = await Promise.all([
+          api.getDashboard(),
+          api.listChannels(),
+          api.listVideos(),
+          api.listUploads(),
+          api.getSettings(),
+          api.getYouTubeOAuthInfo(),
+          api.getSystemCapabilities(),
+          api.getDockerFiles(),
+        ]);
+        hasLoadedOnceRef.current = true;
+        setSummary(dashRes);
+        setChannels(chRes);
+        setVideos(vidRes);
+        setUploads(upRes);
+        setSettings(setRes);
+        setOauthInfo(oauthRes);
+        setCapabilities(capRes);
+        setDockerFiles(docRes);
+      } catch (err) {
+        if (!options.silent) {
+          showNotice('error', err instanceof Error ? err.message : 'Ошибка загрузки данных.');
+        }
+      } finally {
+        if (showSkeleton) setLoadingData(false);
+        if (!options.silent) setRefreshing(false);
+      }
+    },
+    [showNotice]
+  );
+
+  const pollActiveJobs = useCallback(async () => {
     try {
-      const [dashRes, chRes, vidRes, upRes, setRes, oauthRes, capRes, docRes] = await Promise.all([
+      const [dashRes, vidRes, upRes] = await Promise.all([
         api.getDashboard(),
-        api.listChannels(),
         api.listVideos(),
         api.listUploads(),
-        api.getSettings(),
-        api.getYouTubeOAuthInfo(),
-        api.getSystemCapabilities(),
-        api.getDockerFiles(),
       ]);
       setSummary(dashRes);
-      setChannels(chRes);
       setVideos(vidRes);
       setUploads(upRes);
-      setSettings(setRes);
-      setOauthInfo(oauthRes);
-      setCapabilities(capRes);
-      setDockerFiles(docRes);
-    } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Ошибка загрузки данных.');
-    } finally {
-      setLoadingData(false);
+    } catch {
+      // Ignore transient background poll failures without disturbing UI
     }
-  }, [showNotice]);
+  }, []);
+
+  const hasActiveJob = videos.some((v) => v.status === 'downloading' || v.status === 'uploading');
 
   useEffect(() => {
-    const hasActiveJob = videos.some((v) => v.status === 'downloading' || v.status === 'uploading');
     if (!hasActiveJob || !authStatus?.authenticated) return;
     const timer = setInterval(() => {
-      void loadAllData();
+      void pollActiveJobs();
     }, 4000);
     return () => clearInterval(timer);
-  }, [videos, authStatus?.authenticated, loadAllData]);
+  }, [hasActiveJob, authStatus?.authenticated, pollActiveJobs]);
 
   useEffect(() => {
     api
@@ -169,7 +200,7 @@ export default function App() {
         setAuthStatus(status);
         setAuthChecked(true);
         if (status.authenticated) {
-          loadAllData();
+          void loadAllData();
         }
       })
       .catch(() => {
@@ -191,6 +222,7 @@ export default function App() {
 
   function handleLogout() {
     setAuthToken(null);
+    hasLoadedOnceRef.current = false;
     setAuthStatus((prev) =>
       prev ? { ...prev, authenticated: false, username: null } : null
     );
@@ -335,11 +367,11 @@ export default function App() {
 
           <button
             type="button"
-            onClick={loadAllData}
-            disabled={loadingData}
+            onClick={() => void loadAllData()}
+            disabled={refreshing || loadingData}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loadingData ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing || loadingData ? 'animate-spin' : ''}`} />
             <span>Обновить</span>
           </button>
         </header>
@@ -382,7 +414,7 @@ export default function App() {
                       ? `Автоочистка выполнена: удалено файлов — ${res.deletedCount}.`
                       : 'Просроченных файлов старше 20 дней не обнаружено.'
                   );
-                  await loadAllData();
+                  await loadAllData({ silent: true });
                 } catch (err) {
                   showNotice('error', err instanceof Error ? err.message : 'Ошибка очистки.');
                 } finally {
@@ -401,16 +433,16 @@ export default function App() {
               onCreateChannel={async (data) => {
                 await api.createChannel(data);
                 showNotice('info', 'Канал Twitch добавлен в мониторинг.');
-                await loadAllData();
+                await loadAllData({ silent: true });
               }}
               onUpdateChannel={async (id, data) => {
                 await api.updateChannel(id, data);
-                await loadAllData();
+                await loadAllData({ silent: true });
               }}
               onDeleteChannel={async (id) => {
                 await api.deleteChannel(id);
                 showNotice('info', 'Канал удалён.');
-                await loadAllData();
+                await loadAllData({ silent: true });
               }}
               onPollChannel={async (id) => {
                 try {
@@ -419,7 +451,7 @@ export default function App() {
                     'info',
                     res.message || `Опрос завершён: новых видео — ${res.discoveredCount}.`
                   );
-                  await loadAllData();
+                  await loadAllData({ silent: true });
                 } catch (err) {
                   showNotice('error', err instanceof Error ? err.message : 'Ошибка опроса.');
                 }
@@ -439,27 +471,36 @@ export default function App() {
               onCreateVideo={async (data) => {
                 await api.createVideo(data);
                 showNotice('info', 'Ссылка добавлена в очередь обработки.');
-                await loadAllData();
+                await loadAllData({ silent: true });
               }}
               onAdvanceVideo={async (id) => {
                 try {
                   await api.advanceVideo(id);
                   showNotice('info', 'Этап обработки видео обновлён.');
-                  await loadAllData();
+                  await loadAllData({ silent: true });
                 } catch (err) {
                   showNotice('error', err instanceof Error ? err.message : 'Не удалось выполнить этап.');
+                }
+              }}
+              onCancelDownload={async (id) => {
+                try {
+                  await api.cancelDownload(id);
+                  showNotice('info', 'Скачивание файла остановлено, временные части удалены.');
+                  await loadAllData({ silent: true });
+                } catch (err) {
+                  showNotice('error', err instanceof Error ? err.message : 'Не удалось остановить скачивание.');
                 }
               }}
               onRetryVideo={async (id) => {
                 await api.retryVideo(id);
                 showNotice('info', 'Видео возвращено в очередь.');
-                await loadAllData();
+                await loadAllData({ silent: true });
               }}
               onDeleteLocalFile={async (id) => {
                 try {
                   await api.deleteLocalFile(id);
                   showNotice('info', 'Локальный видеофайл удалён с диска.');
-                  await loadAllData();
+                  await loadAllData({ silent: true });
                 } catch (err) {
                   showNotice('error', err instanceof Error ? err.message : 'Ошибка удаления файла.');
                 }
@@ -467,17 +508,17 @@ export default function App() {
               onDeleteVideo={async (id) => {
                 await api.deleteVideo(id);
                 showNotice('info', 'Запись о видео удалена.');
-                await loadAllData();
+                await loadAllData({ silent: true });
               }}
               onUpdateVideo={async (id, data) => {
                 await api.updateVideo(id, data);
-                await loadAllData();
+                await loadAllData({ silent: true });
               }}
               onAnalyzeAi={async (id) => {
                 try {
                   await api.analyzeVideoAi(id);
                   showNotice('info', 'Gemini AI сформировал метаданные и хайлайты для FFmpeg.');
-                  await loadAllData();
+                  await loadAllData({ silent: true });
                 } catch (err) {
                   showNotice('error', err instanceof Error ? err.message : 'Ошибка Gemini AI.');
                 }
@@ -494,7 +535,7 @@ export default function App() {
               loading={loadingData}
               onOAuthUpdated={async (message) => {
                 showNotice('info', message);
-                await loadAllData();
+                await loadAllData({ silent: true });
               }}
               onOAuthError={(message) => showNotice('error', message)}
             />
@@ -507,7 +548,15 @@ export default function App() {
               onSave={async (next) => {
                 await api.updateSettings(next);
                 showNotice('info', 'Настройки системы сохранены.');
-                await loadAllData();
+                await loadAllData({ silent: true });
+              }}
+              onClearTemporary={async () => {
+                const res = await api.clearTemporaryTables();
+                showNotice(
+                  'info',
+                  `Таблицы очищены: видео — ${res.deletedVideos}, задач — ${res.deletedJobs}, логов — ${res.deletedLogs}, файлов — ${res.deletedFiles}.`
+                );
+                await loadAllData({ silent: true });
               }}
             />
           )}

@@ -1,10 +1,16 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { addLog, db, getSettings, STORAGE_DIR } from './db.ts';
+import { addLog, db, getSettings, getVideoById, STORAGE_DIR } from './db.ts';
 import { resolveSafeStoragePath, sanitizeString, validateTwitchUrl } from './security.ts';
-import type { DownloadQuality, Video } from '../src/types.ts';
+import type {
+  DiskSpaceInfo,
+  DownloadQuality,
+  Video,
+  VideoEstimateOption,
+  VideoEstimateResponse,
+} from '../src/types.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -202,6 +208,181 @@ export async function probeLocalMediaFile(fullPath: string): Promise<LocalMediaP
   }
 }
 
+export function getDiskSpaceInfo(): DiskSpaceInfo {
+  let freeBytes = 0;
+  let totalBytes = 0;
+  try {
+    const stats = fs.statfsSync(STORAGE_DIR);
+    const bsize = Number(stats.bsize || 4096);
+    freeBytes = Number(stats.bavail ?? stats.bfree ?? 0) * bsize;
+    totalBytes = Number(stats.blocks ?? 0) * bsize;
+  } catch {
+    freeBytes = 0;
+    totalBytes = 0;
+  }
+
+  let storageUsedBytes = 0;
+  try {
+    for (const file of fs.readdirSync(STORAGE_DIR)) {
+      try {
+        const st = fs.statSync(path.join(STORAGE_DIR, file));
+        if (st.isFile()) storageUsedBytes += st.size;
+      } catch {
+        // ignore unreadable entries
+      }
+    }
+  } catch {
+    storageUsedBytes = 0;
+  }
+
+  return {
+    free_bytes: freeBytes,
+    total_bytes: totalBytes,
+    storage_used_bytes: storageUsedBytes,
+  };
+}
+
+interface YtDlpFormatEntry {
+  format_id?: string;
+  height?: number;
+  width?: number;
+  fps?: number;
+  tbr?: number;
+  vbr?: number;
+  abr?: number;
+  filesize?: number;
+  filesize_approx?: number;
+  vcodec?: string;
+  acodec?: string;
+}
+
+const QUALITY_META: Array<{
+  quality: DownloadQuality;
+  label: string;
+  maxHeight: number;
+  fallbackKbps: number;
+}> = [
+  { quality: 'best', label: 'Максимальное (Source)', maxHeight: 9999, fallbackKbps: 6500 },
+  { quality: '1080p', label: 'До 1080p (Full HD)', maxHeight: 1080, fallbackKbps: 5500 },
+  { quality: '720p', label: 'До 720p (HD)', maxHeight: 720, fallbackKbps: 3000 },
+  { quality: '480p', label: 'До 480p (SD)', maxHeight: 480, fallbackKbps: 1400 },
+  { quality: '360p', label: 'До 360p', maxHeight: 360, fallbackKbps: 800 },
+];
+
+export async function estimateTwitchVideoSizes(sourceUrl: string): Promise<VideoEstimateResponse> {
+  const parsedUrl = validateTwitchUrl(sourceUrl);
+  if (parsedUrl.kind === 'channel' || !parsedUrl.twitchVideoId) {
+    throw new Error('Укажите прямую ссылку на VOD или клип Twitch (например, https://www.twitch.tv/videos/2322554810).');
+  }
+
+  const disk = getDiskSpaceInfo();
+  const ytdlp = await resolveYtDlp();
+  const safetyReserveBytes = 256 * 1024 * 1024; // 256 MB safety buffer
+
+  let title: string | null = null;
+  let durationSeconds: number | null = null;
+  let formats: YtDlpFormatEntry[] = [];
+  let warning: string | null = null;
+
+  if (ytdlp) {
+    try {
+      const { stdout } = await execFileAsync(
+        ytdlp.bin,
+        [...ytdlp.baseArgs, '--dump-single-json', '--no-playlist', parsedUrl.normalizedUrl],
+        { timeout: 25000 }
+      );
+      const info = JSON.parse(stdout || '{}') as {
+        title?: string;
+        duration?: number;
+        formats?: YtDlpFormatEntry[];
+      };
+      title = info.title ? sanitizeString(info.title, 200) : null;
+      durationSeconds = info.duration ? Math.max(0, Math.round(Number(info.duration))) : null;
+      formats = Array.isArray(info.formats) ? info.formats : [];
+    } catch (err) {
+      warning =
+        err instanceof Error
+          ? `Не удалось получить форматы с Twitch через yt-dlp: ${err.message.slice(0, 180)}`
+          : 'Не удалось получить метаданные видео с Twitch.';
+    }
+  } else {
+    warning =
+      'На этом сервере не установлен yt-dlp — расчёт точных форматов с Twitch недоступен, показан объём свободного места на диске.';
+  }
+
+  // Pick best audio-only bitrate if Twitch separates audio
+  const audioOnlyFormats = formats.filter((f) => f.vcodec === 'none' && f.acodec && f.acodec !== 'none');
+  const bestAudioKbps = audioOnlyFormats.reduce((max, f) => Math.max(max, Number(f.abr || f.tbr || 0)), 0);
+
+  const estimates: VideoEstimateOption[] = QUALITY_META.map((tier) => {
+    const eligibleVideoFormats = formats.filter((f) => {
+      const h = Number(f.height || 0);
+      const hasVideo = f.vcodec !== 'none' && h > 0;
+      return hasVideo && h <= tier.maxHeight;
+    });
+
+    eligibleVideoFormats.sort((a, b) => {
+      const hDiff = Number(b.height || 0) - Number(a.height || 0);
+      if (hDiff !== 0) return hDiff;
+      const fpsDiff = Number(b.fps || 0) - Number(a.fps || 0);
+      if (fpsDiff !== 0) return fpsDiff;
+      return Number(b.tbr || b.vbr || 0) - Number(a.tbr || a.vbr || 0);
+    });
+
+    const picked = eligibleVideoFormats[0];
+    let estimatedBytes: number | null = null;
+    let isExact = false;
+    let resolutionLabel: string | null = null;
+
+    if (picked) {
+      const h = Number(picked.height || 0);
+      const fps = picked.fps ? Math.round(Number(picked.fps)) : null;
+      resolutionLabel = h > 0 ? `${h}p${fps && fps >= 45 ? fps : ''}` : null;
+
+      const directSize = Number(picked.filesize || picked.filesize_approx || 0);
+      if (directSize > 0) {
+        estimatedBytes = Math.round(directSize);
+        isExact = true;
+      } else {
+        const pickedTbr = Number(picked.tbr || 0) || Number(picked.vbr || 0) + (picked.acodec === 'none' ? bestAudioKbps : Number(picked.abr || 0));
+        const effectiveKbps = pickedTbr > 0 ? pickedTbr : tier.fallbackKbps;
+        if (durationSeconds && durationSeconds > 0) {
+          estimatedBytes = Math.round(((effectiveKbps * 1000) / 8) * durationSeconds);
+          isExact = pickedTbr > 0;
+        }
+      }
+    } else if (durationSeconds && durationSeconds > 0) {
+      estimatedBytes = Math.round(((tier.fallbackKbps * 1000) / 8) * durationSeconds);
+      resolutionLabel = tier.quality === 'best' ? 'Source' : tier.quality;
+    }
+
+    const fitsOnDisk =
+      estimatedBytes !== null && disk.free_bytes > 0
+        ? estimatedBytes <= Math.max(0, disk.free_bytes - safetyReserveBytes)
+        : null;
+
+    return {
+      quality: tier.quality,
+      label: tier.label,
+      resolution_label: resolutionLabel,
+      estimated_bytes: estimatedBytes,
+      fits_on_disk: fitsOnDisk,
+      is_exact: isExact,
+    };
+  });
+
+  return {
+    normalized_url: parsedUrl.normalizedUrl,
+    twitch_video_id: parsedUrl.twitchVideoId,
+    title,
+    duration_seconds: durationSeconds,
+    yt_dlp_available: Boolean(ytdlp),
+    disk,
+    estimates,
+    warning,
+  };
+}
+
 export async function probeTwitchVideoMetadata(sourceUrl: string): Promise<{
   title?: string;
   durationSeconds?: number;
@@ -226,9 +407,69 @@ export async function probeTwitchVideoMetadata(sourceUrl: string): Promise<{
   }
 }
 
+interface ActiveDownloadEntry {
+  child: ChildProcess;
+  cancelled: boolean;
+}
+
+const activeDownloadProcesses = new Map<number, ActiveDownloadEntry>();
+
+function cleanupPartialVideoFiles(twitchVideoId: string): void {
+  try {
+    for (const fileName of fs.readdirSync(STORAGE_DIR)) {
+      if (fileName.startsWith(`${twitchVideoId}.`)) {
+        try {
+          fs.unlinkSync(resolveSafeStoragePath(STORAGE_DIR, fileName));
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function stopDownloadJob(videoId: number): Video | null {
+  const existing = getVideoById(videoId);
+  if (!existing) return null;
+
+  const active = activeDownloadProcesses.get(videoId);
+  if (active) {
+    active.cancelled = true;
+    try {
+      active.child.kill('SIGTERM');
+      setTimeout(() => {
+        if (active.child.exitCode === null && !active.child.killed) {
+          try {
+            active.child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }, 1500);
+    } catch {
+      // ignore kill error
+    }
+  }
+
+  cleanupPartialVideoFiles(existing.twitch_video_id);
+
+  db.prepare(
+    `UPDATE videos
+     SET status = 'discovered', local_path = NULL, file_size_bytes = 0, video_resolution = NULL,
+         local_file_status = 'none', downloaded_at = NULL, retention_expires_at = NULL,
+         error_message = NULL, updated_at = ?
+     WHERE id = ?`
+  ).run(new Date().toISOString(), videoId);
+
+  addLog('warning', 'worker-download', `Скачивание ${existing.twitch_video_id} остановлено администратором.`);
+  return getVideoById(videoId);
+}
+
 export function startRealDownloadJob(video: Video, aiEnabled: boolean): void {
   const settings = getSettings();
-  const quality = settings.download_quality || 'best';
+  const quality = video.download_quality || settings.download_quality || 'best';
   const formatSelector = buildYtDlpFormatSelector(quality);
   const nowStr = new Date().toISOString();
 
@@ -256,6 +497,7 @@ export function startRealDownloadJob(video: Video, aiEnabled: boolean): void {
       return;
     }
 
+    let downloadEntry: ActiveDownloadEntry | null = null;
     try {
       validateTwitchUrl(video.source_url);
       const archivePath = resolveSafeStoragePath(STORAGE_DIR, 'download-archive.txt');
@@ -279,6 +521,9 @@ export function startRealDownloadJob(video: Video, aiEnabled: boolean): void {
       ];
 
       const child = spawn(ytdlp.bin, args, { shell: false });
+      downloadEntry = { child, cancelled: false };
+      activeDownloadProcesses.set(video.id, downloadEntry);
+
       let stdoutTail = '';
       let stderrTail = '';
 
@@ -293,6 +538,13 @@ export function startRealDownloadJob(video: Video, aiEnabled: boolean): void {
         child.on('error', reject);
         child.on('close', (code) => resolve(code ?? 1));
       });
+
+      activeDownloadProcesses.delete(video.id);
+
+      if (downloadEntry.cancelled) {
+        cleanupPartialVideoFiles(video.twitch_video_id);
+        return;
+      }
 
       if (exitCode !== 0) {
         const errText = (stderrTail.trim() || `yt-dlp завершился с кодом ${exitCode}`).slice(-600);
@@ -381,6 +633,11 @@ export function startRealDownloadJob(video: Video, aiEnabled: boolean): void {
         `Файл ${relativeName} успешно скачан (${(stat.size / (1024 * 1024)).toFixed(1)} МБ${probe.summaryLabel ? `, ${probe.summaryLabel}` : ''}).`
       );
     } catch (err) {
+      activeDownloadProcesses.delete(video.id);
+      if (downloadEntry?.cancelled) {
+        cleanupPartialVideoFiles(video.twitch_video_id);
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Сбой процесса yt-dlp.';
       db.prepare(`UPDATE videos SET status = 'error', error_message = ?, updated_at = ? WHERE id = ?`).run(
         msg,
