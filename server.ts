@@ -40,16 +40,34 @@ import {
   probeLocalMediaFile,
   probeTwitchVideoMetadata,
   resolveYtDlp,
-  startRealDownloadJob,
   stopDownloadJob,
 } from './server/media.ts';
-import { resolveSafeStoragePath, sanitizeString, validateTwitchUrl } from './server/security.ts';
+import {
+  InsufficientDiskError,
+  processNextSequentialQueueItem,
+  SequentialQueueBusyError,
+  startDownloadWithChecks,
+  triggerYouTubeUpload,
+} from './server/pipeline.ts';
+import {
+  getS3CredentialsStatus,
+  getS3ObjectStream,
+  headS3Object,
+  testS3Connection,
+} from './server/s3.ts';
+import {
+  resolveSafeStoragePath,
+  sanitizeString,
+  validateS3BucketName,
+  validateS3EndpointUrl,
+  validateS3Region,
+  validateTwitchUrl,
+} from './server/security.ts';
 import {
   buildYouTubeOAuthUrl,
   clearStoredYouTubeTokens,
   exchangeCodeForYouTubeTokens,
   getYouTubeOAuthPublicInfo,
-  uploadVideoToYouTubeReal,
   verifyOAuthState,
 } from './server/youtube.ts';
 import type { DownloadQuality, VideoStatus, YouTubePrivacy } from './src/types.ts';
@@ -68,10 +86,10 @@ const execFileAsync = promisify(execFile);
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 
-// Run 20-day retention cleanup at boot and every 6 hours
-runRetentionCleanup();
+// Run retention cleanup at boot and every 6 hours
+void runRetentionCleanup().catch(() => {});
 setInterval(() => {
-  runRetentionCleanup();
+  void runRetentionCleanup().catch(() => {});
 }, 6 * 60 * 60 * 1000);
 
 const apiRouter = express.Router();
@@ -151,8 +169,8 @@ apiRouter.get(['/youtube/oauth/callback', '/youtube/oauth/callback/'], async (re
   }
 });
 
-// Range-capable local video stream endpoint authorized via short-lived video-scoped HMAC token or admin Bearer
-apiRouter.get('/videos/:id/stream', (req, res) => {
+// Range-capable local or S3 video stream endpoint authorized via short-lived video-scoped HMAC token or admin Bearer
+apiRouter.get('/videos/:id/stream', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'Некорректный ID видео.' });
@@ -169,8 +187,71 @@ apiRouter.get('/videos/:id/stream', (req, res) => {
 
   const video = getVideoById(id);
   if (!video || !video.local_path) {
-    res.status(404).json({ error: 'Локальный файл не найден.' });
+    res.status(404).json({ error: 'Видеофайл не найден.' });
     return;
+  }
+
+  if (video.storage_driver === 's3') {
+    const settings = getSettings();
+    const s3Cfg = {
+      bucket: settings.s3_bucket,
+      endpoint: settings.s3_endpoint,
+      region: settings.s3_region,
+      forcePathStyle: settings.s3_force_path_style,
+    };
+    try {
+      const head = await headS3Object(s3Cfg, video.local_path);
+      if (!head.exists) {
+        res.status(404).json({ error: 'Файл отсутствует в S3-бакете.' });
+        return;
+      }
+      if (head.sizeBytes < 1024) {
+        res.status(422).json({ error: 'Файл в S3 слишком мал и не является видеофайлом.' });
+        return;
+      }
+
+      if (req.query?.download === '1') {
+        res.setHeader('Content-Disposition', `attachment; filename="${path.basename(video.local_path)}"`);
+      }
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, no-store');
+
+      const range = req.headers.range;
+      if (range) {
+        const match = /^bytes=(\d+)-(\d*)$/.exec(range.trim());
+        if (!match) {
+          res.status(416).setHeader('Content-Range', `bytes */${head.sizeBytes}`).end();
+          return;
+        }
+        const start = Number(match[1]);
+        const end = match[2] ? Math.min(Number(match[2]), head.sizeBytes - 1) : head.sizeBytes - 1;
+        if (start >= head.sizeBytes || start > end) {
+          res.status(416).setHeader('Content-Range', `bytes */${head.sizeBytes}`).end();
+          return;
+        }
+        const s3Stream = await getS3ObjectStream(s3Cfg, video.local_path, `bytes=${start}-${end}`);
+        res.writeHead(206, {
+          'Content-Range': s3Stream.contentRange || `bytes ${start}-${end}/${head.sizeBytes}`,
+          'Content-Length': s3Stream.contentLength || end - start + 1,
+          'Content-Type': s3Stream.contentType || 'video/mp4',
+        });
+        s3Stream.body.pipe(res);
+        return;
+      }
+
+      const s3Stream = await getS3ObjectStream(s3Cfg, video.local_path);
+      res.writeHead(200, {
+        'Content-Length': s3Stream.contentLength || head.sizeBytes,
+        'Content-Type': s3Stream.contentType || 'video/mp4',
+      });
+      s3Stream.body.pipe(res);
+      return;
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Ошибка чтения видео из S3.' });
+      }
+      return;
+    }
   }
 
   let fullPath: string;
@@ -273,6 +354,69 @@ apiRouter.get('/videos/:id/file-info', async (req, res) => {
       warning: null,
     });
     return;
+  }
+
+  if (video.storage_driver === 's3') {
+    const settings = getSettings();
+    try {
+      const head = await headS3Object(
+        {
+          bucket: settings.s3_bucket,
+          endpoint: settings.s3_endpoint,
+          region: settings.s3_region,
+          forcePathStyle: settings.s3_force_path_style,
+        },
+        video.local_path
+      );
+      if (!head.exists) {
+        res.json({
+          exists_on_disk: false,
+          disk_size_bytes: 0,
+          db_size_bytes: dbSize,
+          is_playable: false,
+          resolution: video.video_resolution,
+          fps: null,
+          video_codec: null,
+          audio_codec: null,
+          bitrate_kbps: null,
+          stream_url: null,
+          warning: `Объект ${video.local_path} не найден в S3-бакете ${settings.s3_bucket}.`,
+        });
+        return;
+      }
+      const auth = getAuthStatus(req);
+      const streamToken = signVideoStreamToken(id, auth.username || 'admin');
+      const isPlayable = head.sizeBytes >= 1024;
+      res.json({
+        exists_on_disk: true,
+        disk_size_bytes: head.sizeBytes,
+        db_size_bytes: dbSize,
+        is_playable: isPlayable,
+        resolution: video.video_resolution,
+        fps: null,
+        video_codec: 'MP4 (S3)',
+        audio_codec: null,
+        bitrate_kbps: null,
+        stream_url: isPlayable ? `/twitch/api/videos/${id}/stream?token=${encodeURIComponent(streamToken)}` : null,
+        warning: null,
+      });
+      return;
+    } catch (err) {
+      res.json({
+        exists_on_disk: false,
+        disk_size_bytes: 0,
+        db_size_bytes: dbSize,
+        is_playable: false,
+        resolution: video.video_resolution,
+        fps: null,
+        video_codec: null,
+        audio_codec: null,
+        bitrate_kbps: null,
+        stream_url: null,
+        warning: err instanceof Error ? err.message : 'Не удалось проверить объект в S3-бакете.',
+      });
+      return;
+    }
   }
 
   let fullPath: string;
@@ -553,14 +697,31 @@ apiRouter.post('/videos', async (req, res) => {
     const downloadQuality = allowedQualities.includes(req.body?.download_quality)
       ? (req.body.download_quality as DownloadQuality)
       : settings.download_quality || 'best';
+    const estimatedSizeBytes = Math.max(0, Math.round(Number(req.body?.estimated_size_bytes) || 0));
+    const autoUploadVal =
+      req.body?.auto_upload === true ? 1 : req.body?.auto_upload === false ? 0 : null;
+    const autoDeleteVal =
+      req.body?.auto_delete === true ? 1 : req.body?.auto_delete === false ? 0 : null;
     const now = new Date().toISOString();
 
     const result = db
       .prepare(
-        `INSERT INTO videos (channel_id, source_url, twitch_video_id, title, duration_seconds, status, download_quality, youtube_privacy, created_at, updated_at)
-         VALUES (NULL, ?, ?, ?, ?, 'discovered', ?, ?, ?, ?)`
+        `INSERT INTO videos (channel_id, source_url, twitch_video_id, title, duration_seconds, estimated_size_bytes, status, download_quality, auto_upload, auto_delete, youtube_privacy, created_at, updated_at)
+         VALUES (NULL, ?, ?, ?, ?, ?, 'discovered', ?, ?, ?, ?, ?, ?)`
       )
-      .run(parsed.normalizedUrl, parsed.twitchVideoId, title, duration, downloadQuality, privacy, now, now);
+      .run(
+        parsed.normalizedUrl,
+        parsed.twitchVideoId,
+        title,
+        duration,
+        estimatedSizeBytes,
+        downloadQuality,
+        autoUploadVal,
+        autoDeleteVal,
+        privacy,
+        now,
+        now
+      );
 
     const created = getVideoById(Number(result.lastInsertRowid));
     addLog('info', 'videos', `Добавлена разовая ссылка ${parsed.twitchVideoId} (${title}, качество: ${downloadQuality}).`);
@@ -568,6 +729,28 @@ apiRouter.post('/videos', async (req, res) => {
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Ошибка добавления видео.';
     res.status(400).json({ error: msg.includes('UNIQUE') ? 'Это видео уже находится в базе.' : msg });
+  }
+});
+
+apiRouter.post('/videos/start-queue', async (_req, res) => {
+  try {
+    const result = await processNextSequentialQueueItem();
+    res.status(result.started ? 202 : 200).json(result);
+  } catch (err) {
+    if (err instanceof InsufficientDiskError) {
+      res.status(507).json({
+        code: 'INSUFFICIENT_DISK_SPACE',
+        error: err.message,
+        free_bytes: err.freeBytes,
+        required_bytes: err.requiredBytes,
+        recommended_min_bytes: err.recommendedMinBytes,
+        video_id: err.videoId,
+        video_title: err.videoTitle,
+        quality: err.quality,
+      });
+      return;
+    }
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Не удалось запустить очередь.' });
   }
 });
 
@@ -591,12 +774,53 @@ apiRouter.patch('/videos/:id', (req, res) => {
   const nextQuality = allowedQualities.includes(req.body?.download_quality)
     ? (req.body.download_quality as DownloadQuality)
     : existing.download_quality;
+  const nextEstimatedSize =
+    req.body?.estimated_size_bytes !== undefined
+      ? Math.max(0, Math.round(Number(req.body.estimated_size_bytes) || 0))
+      : nextQuality !== existing.download_quality
+      ? 0
+      : Number(existing.estimated_size_bytes || 0);
+  const nextAutoUpload =
+    req.body?.auto_upload === undefined
+      ? existing.auto_upload === null
+        ? null
+        : existing.auto_upload
+        ? 1
+        : 0
+      : req.body.auto_upload === null
+      ? null
+      : req.body.auto_upload
+      ? 1
+      : 0;
+  const nextAutoDelete =
+    req.body?.auto_delete === undefined
+      ? existing.auto_delete === null
+        ? null
+        : existing.auto_delete
+        ? 1
+        : 0
+      : req.body.auto_delete === null
+      ? null
+      : req.body.auto_delete
+      ? 1
+      : 0;
 
   db.prepare(
     `UPDATE videos
-     SET youtube_title = ?, youtube_description = ?, youtube_tags_json = ?, youtube_privacy = ?, download_quality = ?, updated_at = ?
+     SET youtube_title = ?, youtube_description = ?, youtube_tags_json = ?, youtube_privacy = ?, download_quality = ?, estimated_size_bytes = ?, auto_upload = ?, auto_delete = ?, updated_at = ?
      WHERE id = ?`
-  ).run(nextTitle, nextDesc, JSON.stringify(nextTags), nextPrivacy, nextQuality, new Date().toISOString(), id);
+  ).run(
+    nextTitle,
+    nextDesc,
+    JSON.stringify(nextTags),
+    nextPrivacy,
+    nextQuality,
+    nextEstimatedSize,
+    nextAutoUpload,
+    nextAutoDelete,
+    new Date().toISOString(),
+    id
+  );
 
   res.json(getVideoById(id));
 });
@@ -609,20 +833,34 @@ apiRouter.post('/videos/:id/advance', async (req, res) => {
     return;
   }
 
-  const settings = getSettings();
-  const channel = video.channel_id ? getChannelById(video.channel_id) : null;
-  const aiEnabled =
-    channel?.ai_clipping_enabled !== null && channel?.ai_clipping_enabled !== undefined
-      ? channel.ai_clipping_enabled
-      : settings.ai_clipping_enabled;
-
-  const now = new Date();
-  const nowStr = now.toISOString();
+  const nowStr = new Date().toISOString();
 
   if (video.status === 'discovered') {
-    startRealDownloadJob(video, aiEnabled);
-    res.status(202).json(getVideoById(id));
-    return;
+    try {
+      const updated = await startDownloadWithChecks(id);
+      res.status(202).json(updated);
+      return;
+    } catch (err) {
+      if (err instanceof InsufficientDiskError) {
+        res.status(507).json({
+          code: 'INSUFFICIENT_DISK_SPACE',
+          error: err.message,
+          free_bytes: err.freeBytes,
+          required_bytes: err.requiredBytes,
+          recommended_min_bytes: err.recommendedMinBytes,
+          video_id: err.videoId,
+          video_title: err.videoTitle,
+          quality: err.quality,
+        });
+        return;
+      }
+      if (err instanceof SequentialQueueBusyError) {
+        res.status(409).json({ error: err.message });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Не удалось запустить скачивание.' });
+      return;
+    }
   }
 
   if (video.status === 'downloading') {
@@ -638,77 +876,15 @@ apiRouter.post('/videos/:id/advance', async (req, res) => {
   }
 
   if (video.status === 'ready_to_upload') {
-    const summary = getDashboardSummary();
-    if (
-      summary.quota_used_today + 1600 > summary.quota_limit_daily ||
-      summary.uploads_today >= settings.max_uploads_per_day
-    ) {
-      db.prepare(
-        `INSERT INTO upload_jobs (video_id, youtube_channel_id, status, quota_consumed, retry_count, error_message, scheduled_at, created_at)
-         VALUES (?, ?, 'quota_paused', 0, 0, ?, ?, ?)`
-      ).run(
-        id,
-        'UC_igrovoikompas_vod',
-        'Превышен дневной лимит загрузок или квоты YouTube Data API v3.',
-        new Date(now.getTime() + 86_400_000).toISOString(),
-        nowStr
-      );
-      res.status(429).json({ error: 'Достигнут дневной лимит загрузок или квота YouTube API. Задача отложена.' });
+    const uploadResult = await triggerYouTubeUpload(id, { isAuto: false });
+    if (uploadResult.quotaPaused) {
+      res.status(429).json({ error: uploadResult.error });
       return;
     }
-
-    if (!video.local_path) {
-      res.status(400).json({ error: 'Локальный файл не найден. Сначала скачайте видео через yt-dlp.' });
+    if (!uploadResult.started) {
+      res.status(400).json({ error: uploadResult.error || 'Не удалось запустить загрузку на YouTube.' });
       return;
     }
-
-    const resolved = resolveSafeStoragePath(STORAGE_DIR, video.local_path);
-    const oauthInfo = getYouTubeOAuthPublicInfo();
-    const targetChannelId = oauthInfo.channel_id || 'UC_igrovoikompas_vod';
-
-    db.prepare(`UPDATE videos SET status = 'uploading', error_message = NULL, updated_at = ? WHERE id = ?`).run(
-      nowStr,
-      id
-    );
-    addLog('info', 'worker-upload', `Начата загрузка ${video.twitch_video_id} на YouTube...`);
-
-    void (async () => {
-      try {
-        const uploadRes = await uploadVideoToYouTubeReal(video, resolved);
-        const doneStr = new Date().toISOString();
-
-        db.prepare(
-          `UPDATE videos
-           SET status = 'published', youtube_video_id = ?, youtube_privacy = ?, error_message = NULL, updated_at = ?
-           WHERE id = ?`
-        ).run(uploadRes.youtubeVideoId, video.youtube_privacy || settings.youtube_default_privacy, doneStr, id);
-
-        db.prepare(
-          `INSERT INTO upload_jobs (video_id, youtube_channel_id, status, quota_consumed, retry_count, scheduled_at, completed_at, created_at)
-           VALUES (?, ?, 'completed', 1600, 0, ?, ?, ?)`
-        ).run(id, targetChannelId, nowStr, doneStr, nowStr);
-
-        addLog(
-          'info',
-          'worker-upload',
-          `Видео ${video.twitch_video_id} опубликовано на YouTube (${uploadRes.youtubeVideoId}, статус: ${video.youtube_privacy}).`
-        );
-      } catch (err) {
-        const failStr = new Date().toISOString();
-        const msg = err instanceof Error ? err.message : 'Ошибка загрузки на YouTube.';
-        db.prepare(`UPDATE videos SET status = 'error', error_message = ?, updated_at = ? WHERE id = ?`).run(
-          msg,
-          failStr,
-          id
-        );
-        db.prepare(
-          `INSERT INTO upload_jobs (video_id, youtube_channel_id, status, quota_consumed, retry_count, error_message, scheduled_at, created_at)
-           VALUES (?, ?, 'failed', 0, 0, ?, ?, ?)`
-        ).run(id, targetChannelId, msg, nowStr, nowStr);
-        addLog('error', 'worker-upload', `Сбой загрузки ${video.twitch_video_id}: ${msg}`);
-      }
-    })();
-
     res.status(202).json(getVideoById(id));
     return;
   }
@@ -727,7 +903,7 @@ apiRouter.post('/videos/:id/cancel-download', (req, res) => {
   res.json(updated);
 });
 
-apiRouter.post('/videos/:id/retry', (req, res) => {
+apiRouter.post('/videos/:id/retry', async (req, res) => {
   const id = Number(req.params.id);
   const video = getVideoById(id);
   if (!video) {
@@ -736,7 +912,7 @@ apiRouter.post('/videos/:id/retry', (req, res) => {
   }
 
   if (video.local_file_status === 'present') {
-    deleteLocalVideoFile(id);
+    await deleteLocalVideoFile(id);
   }
 
   db.prepare('DELETE FROM download_archive WHERE twitch_video_id = ?').run(video.twitch_video_id);
@@ -756,7 +932,7 @@ apiRouter.post('/videos/:id/retry', (req, res) => {
 
   db.prepare(
     `UPDATE videos
-     SET status = 'discovered', local_path = NULL, file_size_bytes = 0, video_resolution = NULL,
+     SET status = 'discovered', local_path = NULL, storage_driver = 'local', file_size_bytes = 0, video_resolution = NULL,
          local_file_status = 'none', downloaded_at = NULL, retention_expires_at = NULL,
          youtube_video_id = NULL, error_message = NULL, updated_at = ?
      WHERE id = ?`
@@ -766,7 +942,7 @@ apiRouter.post('/videos/:id/retry', (req, res) => {
   res.json(getVideoById(id));
 });
 
-apiRouter.delete('/videos/:id/local-file', (req, res) => {
+apiRouter.delete('/videos/:id/local-file', async (req, res) => {
   const id = Number(req.params.id);
   const video = getVideoById(id);
   if (!video) {
@@ -774,14 +950,18 @@ apiRouter.delete('/videos/:id/local-file', (req, res) => {
     return;
   }
   if (video.local_file_status !== 'present') {
-    res.status(400).json({ error: 'Локальный файл уже удалён или ещё не скачан.' });
+    res.status(400).json({ error: 'Файл уже удалён или ещё не скачан.' });
     return;
   }
-  const updated = deleteLocalVideoFile(id);
-  res.json(updated);
+  try {
+    const updated = await deleteLocalVideoFile(id);
+    res.json(updated);
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Ошибка удаления файла.' });
+  }
 });
 
-apiRouter.delete('/videos/:id', (req, res) => {
+apiRouter.delete('/videos/:id', async (req, res) => {
   const id = Number(req.params.id);
   const video = getVideoById(id);
   if (!video) {
@@ -792,7 +972,11 @@ apiRouter.delete('/videos/:id', (req, res) => {
     stopDownloadJob(id);
   }
   if (video.local_file_status === 'present') {
-    deleteLocalVideoFile(id);
+    try {
+      await deleteLocalVideoFile(id);
+    } catch {
+      // Ignore storage error when deleting queue item
+    }
   }
   cleanupPartialVideoFiles(video.twitch_video_id);
 
@@ -885,43 +1069,93 @@ apiRouter.post('/youtube/oauth/disconnect', (_req, res) => {
 });
 
 apiRouter.get('/settings', (_req, res) => {
-  res.json(getSettings());
+  const s3Creds = getS3CredentialsStatus();
+  res.json({
+    ...getSettings(),
+    s3_credentials_configured: s3Creds.configured,
+    s3_access_key_masked: s3Creds.accessKeyMasked,
+  });
 });
 
 apiRouter.put('/settings', (req, res) => {
-  const body = req.body || {};
-  const allowedQualities: DownloadQuality[] = ['best', '1080p', '720p', '480p', '360p'];
-  const updated = updateSettings({
-    ai_clipping_enabled: body.ai_clipping_enabled !== undefined ? Boolean(body.ai_clipping_enabled) : undefined,
-    download_quality: allowedQualities.includes(body.download_quality) ? body.download_quality : undefined,
-    poll_interval_default: body.poll_interval_default !== undefined ? Number(body.poll_interval_default) : undefined,
-    max_uploads_per_day: body.max_uploads_per_day !== undefined ? Number(body.max_uploads_per_day) : undefined,
-    youtube_default_privacy: ['unlisted', 'private', 'public'].includes(body.youtube_default_privacy)
-      ? body.youtube_default_privacy
-      : undefined,
-    retention_days: body.retention_days !== undefined ? Number(body.retention_days) : undefined,
-    storage_backend: body.storage_backend === 's3' ? 's3' : body.storage_backend === 'local' ? 'local' : undefined,
-    s3_bucket: typeof body.s3_bucket === 'string' ? sanitizeString(body.s3_bucket, 128) : undefined,
-    s3_endpoint: typeof body.s3_endpoint === 'string' ? sanitizeString(body.s3_endpoint, 256) : undefined,
-    youtube_channel_name: typeof body.youtube_channel_name === 'string' ? sanitizeString(body.youtube_channel_name, 128) : undefined,
-    youtube_oauth_connected: body.youtube_oauth_connected !== undefined ? Boolean(body.youtube_oauth_connected) : undefined,
-    youtube_daily_quota_limit: body.youtube_daily_quota_limit !== undefined ? Number(body.youtube_daily_quota_limit) : undefined,
-  });
-  addLog(
-    'info',
-    'settings',
-    `Настройки системы обновлены (качество: ${updated.download_quality}, AI: ${updated.ai_clipping_enabled ? 'вкл' : 'выкл'}, TTL: ${updated.retention_days} дн.).`
-  );
-  res.json(updated);
+  try {
+    const body = req.body || {};
+    const allowedQualities: DownloadQuality[] = ['best', '1080p', '720p', '480p', '360p'];
+    const nextBackend = body.storage_backend === 's3' ? 's3' : body.storage_backend === 'local' ? 'local' : undefined;
+
+    const validatedBucket =
+      typeof body.s3_bucket === 'string' ? validateS3BucketName(body.s3_bucket) : undefined;
+    const validatedEndpoint =
+      typeof body.s3_endpoint === 'string' ? validateS3EndpointUrl(body.s3_endpoint) : undefined;
+    const validatedRegion =
+      typeof body.s3_region === 'string' ? validateS3Region(body.s3_region) : undefined;
+
+    const updated = updateSettings({
+      ai_clipping_enabled: body.ai_clipping_enabled !== undefined ? Boolean(body.ai_clipping_enabled) : undefined,
+      download_quality: allowedQualities.includes(body.download_quality) ? body.download_quality : undefined,
+      poll_interval_default: body.poll_interval_default !== undefined ? Number(body.poll_interval_default) : undefined,
+      max_uploads_per_day: body.max_uploads_per_day !== undefined ? Number(body.max_uploads_per_day) : undefined,
+      youtube_default_privacy: ['unlisted', 'private', 'public'].includes(body.youtube_default_privacy)
+        ? body.youtube_default_privacy
+        : undefined,
+      retention_days: body.retention_days !== undefined ? Number(body.retention_days) : undefined,
+      storage_backend: nextBackend,
+      s3_bucket: validatedBucket,
+      s3_endpoint: validatedEndpoint,
+      s3_region: validatedRegion,
+      s3_force_path_style:
+        body.s3_force_path_style !== undefined ? Boolean(body.s3_force_path_style) : undefined,
+      auto_upload_enabled:
+        body.auto_upload_enabled !== undefined ? Boolean(body.auto_upload_enabled) : undefined,
+      auto_delete_after_upload:
+        body.auto_delete_after_upload !== undefined ? Boolean(body.auto_delete_after_upload) : undefined,
+      youtube_channel_name:
+        typeof body.youtube_channel_name === 'string' ? sanitizeString(body.youtube_channel_name, 128) : undefined,
+      youtube_oauth_connected: body.youtube_oauth_connected !== undefined ? Boolean(body.youtube_oauth_connected) : undefined,
+      youtube_daily_quota_limit:
+        body.youtube_daily_quota_limit !== undefined ? Number(body.youtube_daily_quota_limit) : undefined,
+    });
+    const s3Creds = getS3CredentialsStatus();
+    addLog(
+      'info',
+      'settings',
+      `Настройки системы обновлены (хранилище: ${updated.storage_backend}, качество: ${updated.download_quality}, авто-YouTube: ${updated.auto_upload_enabled ? 'вкл' : 'выкл'}, авто-удаление: ${updated.auto_delete_after_upload ? 'вкл' : 'выкл'}, AI: ${updated.ai_clipping_enabled ? 'вкл' : 'выкл'}, TTL: ${updated.retention_days} дн.).`
+    );
+    res.json({
+      ...updated,
+      s3_credentials_configured: s3Creds.configured,
+      s3_access_key_masked: s3Creds.accessKeyMasked,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Некорректные настройки S3.' });
+  }
 });
 
-apiRouter.post('/maintenance/cleanup-expired', (_req, res) => {
-  const result = runRetentionCleanup();
+apiRouter.post('/system/s3-test', async (req, res) => {
+  try {
+    const current = getSettings();
+    const body = req.body || {};
+    const result = await testS3Connection({
+      bucket: typeof body.s3_bucket === 'string' && body.s3_bucket.trim() ? body.s3_bucket : current.s3_bucket,
+      endpoint: typeof body.s3_endpoint === 'string' && body.s3_endpoint.trim() ? body.s3_endpoint : current.s3_endpoint,
+      region: typeof body.s3_region === 'string' && body.s3_region.trim() ? body.s3_region : current.s3_region,
+      forcePathStyle:
+        body.s3_force_path_style !== undefined ? Boolean(body.s3_force_path_style) : current.s3_force_path_style,
+    });
+    addLog('info', 'settings', result.message);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Ошибка проверки S3.' });
+  }
+});
+
+apiRouter.post('/maintenance/cleanup-expired', async (_req, res) => {
+  const result = await runRetentionCleanup();
   res.json(result);
 });
 
-apiRouter.post('/maintenance/clear-temporary', (_req, res) => {
-  const result = clearTemporaryTables();
+apiRouter.post('/maintenance/clear-temporary', async (_req, res) => {
+  const result = await clearTemporaryTables();
   res.json(result);
 });
 

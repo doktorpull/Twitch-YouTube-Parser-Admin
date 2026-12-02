@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Clock,
@@ -19,7 +20,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api } from '../lib/api.ts';
+import { api, InsufficientDiskSpaceError } from '../lib/api.ts';
 import {
   formatBytes,
   formatDateTime,
@@ -33,6 +34,7 @@ import type {
   Channel,
   DiskSpaceInfo,
   DownloadQuality,
+  InsufficientDiskSpaceDetails,
   MediaCapabilities,
   Video,
   VideoEstimateResponse,
@@ -55,7 +57,11 @@ interface VideosViewProps {
     youtube_privacy?: string;
     download_quality?: DownloadQuality;
     duration_seconds?: number;
+    estimated_size_bytes?: number;
+    auto_upload?: boolean;
+    auto_delete?: boolean;
   }) => Promise<void>;
+  onStartAutoQueue: () => Promise<void>;
   onAdvanceVideo: (id: number) => Promise<void>;
   onCancelDownload: (id: number) => Promise<void>;
   onRetryVideo: (id: number) => Promise<void>;
@@ -83,6 +89,7 @@ export function VideosView({
   onStatusFilterChange,
   loading,
   onCreateVideo,
+  onStartAutoQueue,
   onAdvanceVideo,
   onCancelDownload,
   onRetryVideo,
@@ -97,6 +104,8 @@ export function VideosView({
   const [newTitle, setNewTitle] = useState('');
   const [newPrivacy, setNewPrivacy] = useState<YouTubePrivacy>(settings.youtube_default_privacy);
   const [newQuality, setNewQuality] = useState<DownloadQuality>(settings.download_quality || 'best');
+  const [newAutoUpload, setNewAutoUpload] = useState<boolean>(Boolean(settings.auto_upload_enabled));
+  const [newAutoDelete, setNewAutoDelete] = useState<boolean>(Boolean(settings.auto_delete_after_upload));
   const [diskInfo, setDiskInfo] = useState<DiskSpaceInfo | null>(null);
   const [estimate, setEstimate] = useState<VideoEstimateResponse | null>(null);
   const [estimating, setEstimating] = useState(false);
@@ -113,6 +122,10 @@ export function VideosView({
   const [fileInfo, setFileInfo] = useState<VideoFileInfo | null>(null);
   const [fileInfoLoading, setFileInfoLoading] = useState(false);
   const [previewExpanded, setPreviewExpanded] = useState(false);
+  const [queueStarting, setQueueStarting] = useState(false);
+  const [diskWarning, setDiskWarning] = useState<InsufficientDiskSpaceDetails | null>(null);
+  const [diskWarningQuality, setDiskWarningQuality] = useState<DownloadQuality>('720p');
+  const [retryingDiskAction, setRetryingDiskAction] = useState(false);
 
   const selectedVideo = useMemo(
     () => videos.find((v) => v.id === selectedId) || null,
@@ -158,6 +171,35 @@ export function VideosView({
     });
   }, [videos, statusFilter, search]);
 
+  function getEffectiveAutoUpload(video: Video): boolean {
+    if (video.auto_upload !== null && video.auto_upload !== undefined) return Boolean(video.auto_upload);
+    return Boolean(settings.auto_upload_enabled);
+  }
+
+  function getEffectiveAutoDelete(video: Video): boolean {
+    if (video.auto_delete !== null && video.auto_delete !== undefined) return Boolean(video.auto_delete);
+    return Boolean(settings.auto_delete_after_upload);
+  }
+
+  function suggestLowerQuality(q: DownloadQuality): DownloadQuality {
+    if (q === 'best' || q === '1080p') return '720p';
+    if (q === '720p') return '480p';
+    return '360p';
+  }
+
+  const hasActiveTransfer = useMemo(
+    () => videos.some((v) => v.status === 'downloading' || v.status === 'uploading'),
+    [videos]
+  );
+
+  const autoQueuePendingCount = useMemo(
+    () =>
+      videos.filter(
+        (v) => v.status === 'discovered' && getEffectiveAutoUpload(v) && getEffectiveAutoDelete(v)
+      ).length,
+    [videos, settings.auto_upload_enabled, settings.auto_delete_after_upload]
+  );
+
   function isAiAllowedForVideo(video: Video): boolean {
     if (!video.channel_id) return settings.ai_clipping_enabled;
     const ch = channels.find((c) => c.id === video.channel_id);
@@ -168,6 +210,8 @@ export function VideosView({
   function openAddModal() {
     setNewPrivacy(settings.youtube_default_privacy);
     setNewQuality(settings.download_quality || 'best');
+    setNewAutoUpload(Boolean(settings.auto_upload_enabled));
+    setNewAutoDelete(Boolean(settings.auto_delete_after_upload));
     setEstimate(null);
     setEstimateError(null);
     setAddError(null);
@@ -215,12 +259,16 @@ export function VideosView({
     setAddError(null);
     setSubmitting(true);
     try {
+      const chosenEstimate = estimate?.estimates.find((item) => item.quality === newQuality);
       await onCreateVideo({
         source_url: sourceUrl,
         title: newTitle.trim() || undefined,
         youtube_privacy: newPrivacy,
         download_quality: newQuality,
         duration_seconds: estimate?.duration_seconds || undefined,
+        estimated_size_bytes: chosenEstimate?.estimated_bytes || undefined,
+        auto_upload: newAutoUpload,
+        auto_delete: newAutoDelete,
       });
       setSourceUrl('');
       setNewTitle('');
@@ -246,8 +294,45 @@ export function VideosView({
     setBusyVideoId(id);
     try {
       await onAdvanceVideo(id);
+    } catch (err) {
+      if (err instanceof InsufficientDiskSpaceError) {
+        setDiskWarning(err.details);
+        setDiskWarningQuality(suggestLowerQuality(err.details.quality));
+      }
     } finally {
       setBusyVideoId(null);
+    }
+  }
+
+  async function handleStartAutoQueue() {
+    setQueueStarting(true);
+    try {
+      await onStartAutoQueue();
+    } catch (err) {
+      if (err instanceof InsufficientDiskSpaceError) {
+        setDiskWarning(err.details);
+        setDiskWarningQuality(suggestLowerQuality(err.details.quality));
+      }
+    } finally {
+      setQueueStarting(false);
+    }
+  }
+
+  async function handleRetryWithLowerQuality() {
+    if (!diskWarning) return;
+    const targetId = diskWarning.video_id;
+    setRetryingDiskAction(true);
+    try {
+      await onUpdateVideo(targetId, { download_quality: diskWarningQuality });
+      setDiskWarning(null);
+      await onAdvanceVideo(targetId);
+    } catch (err) {
+      if (err instanceof InsufficientDiskSpaceError) {
+        setDiskWarning(err.details);
+        setDiskWarningQuality(suggestLowerQuality(err.details.quality));
+      }
+    } finally {
+      setRetryingDiskAction(false);
     }
   }
 
@@ -323,7 +408,7 @@ export function VideosView({
           ))}
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
@@ -334,6 +419,25 @@ export function VideosView({
               className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 w-56 focus:outline-none focus:ring-2 focus:ring-violet-600"
             />
           </div>
+
+          {autoQueuePendingCount > 0 && (
+            <button
+              type="button"
+              disabled={queueStarting || hasActiveTransfer}
+              onClick={() => void handleStartAutoQueue()}
+              title={
+                hasActiveTransfer
+                  ? 'Очередь автоматически продолжит работу после завершения текущего видео и освобождения места'
+                  : 'Поочерёдно скачать, загрузить на YouTube и удалить файлы'
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-violet-900 bg-violet-50 border border-violet-300 hover:bg-violet-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>
+                {queueStarting ? 'Запуск...' : `Запустить авто-очередь (${autoQueuePendingCount})`}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -396,10 +500,20 @@ export function VideosView({
                     >
                       <td className="py-3 px-4 max-w-md">
                         <div className="font-medium text-slate-900 truncate">{v.title}</div>
-                        <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5 font-mono">
+                        <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5 font-mono">
                           <span>{v.twitch_video_id}</span>
                           <span aria-hidden="true">·</span>
                           <span>{v.channel_name || 'Разовая ссылка'}</span>
+                          {getEffectiveAutoUpload(v) && (
+                            <span className="font-sans text-[10px] font-medium px-1.5 py-0.5 rounded bg-violet-50 text-violet-800 border border-violet-200">
+                              Авто-YouTube
+                            </span>
+                          )}
+                          {getEffectiveAutoDelete(v) && (
+                            <span className="font-sans text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                              Авто-удаление
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="py-3 px-4 font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
@@ -417,10 +531,13 @@ export function VideosView({
                         {v.local_file_status === 'present' ? (
                           <div>
                             <div className="text-slate-700 tabular-nums">
+                              {v.storage_driver === 's3' && (
+                                <span className="font-mono font-semibold text-violet-700 mr-1.5">S3</span>
+                              )}
                               <span className="font-mono">{formatBytes(v.file_size_bytes)}</span>
                               <span aria-hidden="true" className="mx-1.5 text-slate-400">·</span>
                               <span className={daysLeft !== null && daysLeft <= 3 ? 'text-amber-700 font-medium' : 'text-slate-500'}>
-                                {daysLeft !== null ? (daysLeft > 0 ? `осталось ${daysLeft} дн.` : 'истекает') : 'на диске'}
+                                {daysLeft !== null ? (daysLeft > 0 ? `осталось ${daysLeft} дн.` : 'истекает') : v.storage_driver === 's3' ? 'в S3' : 'на диске'}
                               </span>
                             </div>
                             {v.video_resolution && (
@@ -608,10 +725,13 @@ export function VideosView({
               {selectedVideo.local_file_status === 'present' ? (
                 <div className="space-y-3 text-xs text-slate-600">
                   <div className="font-mono bg-slate-50 border border-slate-200 rounded px-3 py-2 text-slate-800 flex flex-wrap items-center justify-between gap-2">
-                    <span>{selectedVideo.local_path}</span>
+                    <span>
+                      {selectedVideo.storage_driver === 's3' ? `s3://${settings.s3_bucket || 'bucket'}/` : ''}
+                      {selectedVideo.local_path}
+                    </span>
                     {fileInfo && (
                       <span className="text-[11px] text-slate-500">
-                        На диске: {formatBytes(fileInfo.disk_size_bytes)}
+                        {selectedVideo.storage_driver === 's3' ? 'В S3' : 'На диске'}: {formatBytes(fileInfo.disk_size_bytes)}
                         {fileInfo.resolution ? ` · ${fileInfo.resolution}` : ''}
                         {fileInfo.fps ? ` @ ${fileInfo.fps}fps` : ''}
                         {fileInfo.video_codec ? ` (${fileInfo.video_codec.toUpperCase()})` : ''}
@@ -781,6 +901,30 @@ export function VideosView({
                       <option value="480p">До 480p (SD)</option>
                       <option value="360p">До 360p</option>
                     </select>
+                  </div>
+                )}
+
+                {selectedVideo.status !== 'published' && (
+                  <div className="border border-slate-200 rounded-lg p-3 bg-slate-50 space-y-2">
+                    <div className="text-xs font-medium text-slate-700">Автоматизация для этого видео</div>
+                    <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={getEffectiveAutoUpload(selectedVideo)}
+                        onChange={(e) => onUpdateVideo(selectedVideo.id, { auto_upload: e.target.checked })}
+                        className="mt-0.5 rounded border-slate-300 text-violet-700 focus:ring-violet-600"
+                      />
+                      <span>Автоматически загрузить на YouTube после скачивания</span>
+                    </label>
+                    <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={getEffectiveAutoDelete(selectedVideo)}
+                        onChange={(e) => onUpdateVideo(selectedVideo.id, { auto_delete: e.target.checked })}
+                        className="mt-0.5 rounded border-slate-300 text-violet-700 focus:ring-violet-600"
+                      />
+                      <span>Автоматически удалить файл после публикации на YouTube</span>
+                    </label>
                   </div>
                 )}
 
@@ -1048,9 +1192,9 @@ export function VideosView({
                   if (!chosen || chosen.estimated_bytes === null || !diskInfo) return null;
                   if (chosen.fits_on_disk === false) {
                     return (
-                      <div className="mt-2.5 p-2.5 text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg leading-relaxed">
-                        Файл (~{formatBytes(chosen.estimated_bytes)}) не поместится на диск (свободно {formatBytes(diskInfo.free_bytes)}).
-                        Выберите разрешение ниже (например, 720p или 480p) либо освободите место на сервере перед скачиванием.
+                      <div className="mt-2.5 p-2.5 text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg leading-relaxed">
+                        Файл (~{formatBytes(chosen.estimated_bytes)}) сейчас может не поместиться на диск (свободно {formatBytes(diskInfo.free_bytes)}).
+                        Вы можете добавить ссылку в очередь уже сейчас — свободное место будет повторно проверено при нажатии «Скачать» (или после освобождения места предыдущими задачами).
                       </div>
                     );
                   }
@@ -1087,6 +1231,45 @@ export function VideosView({
                 </select>
               </div>
 
+              <div className="border border-slate-200 rounded-lg p-3.5 bg-slate-50 space-y-2.5">
+                <div className="text-xs font-semibold text-slate-800">Автоматизация после скачивания</div>
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={newAutoUpload}
+                    onChange={(e) => setNewAutoUpload(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-violet-700 focus:ring-violet-600"
+                  />
+                  <span>
+                    <span className="font-medium text-slate-900">Автоматическая загрузка на YouTube</span>
+                    <span className="block text-slate-500 mt-0.5">
+                      После завершения yt-dlp ролик сразу отправится на YouTube (при исчерпании квоты загрузка поставится на паузу).
+                    </span>
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={newAutoDelete}
+                    onChange={(e) => setNewAutoDelete(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-violet-700 focus:ring-violet-600"
+                  />
+                  <span>
+                    <span className="font-medium text-slate-900">Автоматическое удаление скачанного файла</span>
+                    <span className="block text-slate-500 mt-0.5">
+                      Сразу после успешной публикации на YouTube локальный файл (или объект S3) удалится для освобождения места.
+                    </span>
+                  </span>
+                </label>
+
+                {newAutoUpload && newAutoDelete && (
+                  <div className="text-[11px] text-violet-900 bg-violet-50 border border-violet-200 rounded px-2.5 py-2 leading-relaxed">
+                    Поочерёдный режим активен: при запуске авто-очереди следующее видео начнёт скачиваться только после загрузки текущего на YouTube и освобождения места.
+                  </div>
+                )}
+              </div>
+
               {addError && (
                 <div className="p-2.5 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg">
                   {addError}
@@ -1110,6 +1293,96 @@ export function VideosView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {diskWarning && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-red-50 border border-red-200 rounded-lg text-red-700 shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-semibold text-slate-900">Недостаточно свободного места</h3>
+                  {diskWarning.video_title && (
+                    <p className="text-xs text-slate-500 mt-0.5 line-clamp-1">{diskWarning.video_title}</p>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDiskWarning(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-600">Свободно на диске сервера:</span>
+                <span className="font-mono font-semibold text-red-700 tabular-nums">
+                  {formatBytes(diskWarning.free_bytes)}
+                </span>
+              </div>
+              {diskWarning.required_bytes > 0 && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">Оценка файла ({diskWarning.quality}):</span>
+                  <span className="font-mono text-slate-900 tabular-nums">
+                    ~{formatBytes(diskWarning.required_bytes)}
+                  </span>
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200">
+                <span className="text-slate-600">Требуется (с резервом 256 МБ):</span>
+                <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                  {formatBytes(diskWarning.recommended_min_bytes)}
+                </span>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-600 leading-relaxed">
+              На сервере не хватает места для скачивания в качестве <code className="font-mono">{diskWarning.quality}</code>.
+              Освободите место (например, удалив уже загруженные файлы) или выберите более низкое разрешение и повторите запуск.
+            </p>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Выбрать разрешение пониже и скачать
+              </label>
+              <select
+                value={diskWarningQuality}
+                onChange={(e) => setDiskWarningQuality(e.target.value as DownloadQuality)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-violet-600"
+              >
+                <option value="1080p">До 1080p (Full HD)</option>
+                <option value="720p">До 720p (HD)</option>
+                <option value="480p">До 480p (SD)</option>
+                <option value="360p">До 360p</option>
+              </select>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setDiskWarning(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Закрыть
+              </button>
+              <button
+                type="button"
+                disabled={retryingDiskAction}
+                onClick={() => void handleRetryWithLowerQuality()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-violet-700 hover:bg-violet-800 rounded-lg disabled:opacity-50 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{retryingDiskAction ? 'Проверка...' : 'Сменить качество и скачать'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

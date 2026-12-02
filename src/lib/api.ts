@@ -6,13 +6,25 @@ import type {
   DiskSpaceInfo,
   DockerBundleFile,
   DownloadQuality,
+  InsufficientDiskSpaceDetails,
   MediaCapabilities,
+  S3TestResult,
   UploadJob,
   Video,
   VideoEstimateResponse,
   VideoFileInfo,
   YouTubeOAuthInfo,
 } from '../types.ts';
+
+export class InsufficientDiskSpaceError extends Error {
+  details: InsufficientDiskSpaceDetails;
+
+  constructor(details: InsufficientDiskSpaceDetails) {
+    super(details.error);
+    this.name = 'InsufficientDiskSpaceError';
+    this.details = details;
+  }
+}
 
 let memoryToken: string | null = null;
 
@@ -41,9 +53,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!res.ok) {
     let errorMessage = `Ошибка сервера (${res.status})`;
     try {
-      const payload = (await res.json()) as { error?: string };
+      const payload = (await res.json()) as { error?: string; code?: string } & Partial<InsufficientDiskSpaceDetails>;
+      if (payload?.code === 'INSUFFICIENT_DISK_SPACE') {
+        throw new InsufficientDiskSpaceError(payload as InsufficientDiskSpaceDetails);
+      }
       if (payload?.error) errorMessage = payload.error;
-    } catch {
+    } catch (err) {
+      if (err instanceof InsufficientDiskSpaceError) throw err;
       // Ignore non-JSON body
     }
     throw new Error(errorMessage);
@@ -106,10 +122,17 @@ export const api = {
     youtube_privacy?: string;
     download_quality?: DownloadQuality;
     duration_seconds?: number;
+    estimated_size_bytes?: number;
+    auto_upload?: boolean;
+    auto_delete?: boolean;
   }) =>
     request<Video>('/videos', {
       method: 'POST',
       body: JSON.stringify(data),
+    }),
+  startAutoQueue: () =>
+    request<{ started: boolean; video: Video | null; message: string }>('/videos/start-queue', {
+      method: 'POST',
     }),
   updateVideo: (id: number, data: Partial<Video>) =>
     request<Video>(`/videos/${id}`, {
@@ -154,6 +177,16 @@ export const api = {
 
   getSystemCapabilities: () => request<MediaCapabilities>('/system/capabilities'),
   getDiskInfo: () => request<DiskSpaceInfo>('/system/disk'),
+  testS3Connection: (data: {
+    s3_bucket: string;
+    s3_endpoint: string;
+    s3_region: string;
+    s3_force_path_style: boolean;
+  }) =>
+    request<S3TestResult>('/system/s3-test', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
 
   getSettings: () => request<AppSettings>('/settings'),
   updateSettings: (data: Partial<AppSettings>) =>

@@ -115,3 +115,89 @@ export function sanitizeString(value: unknown, maxLength = 255): string {
   if (typeof value !== 'string') return '';
   return value.trim().slice(0, maxLength);
 }
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::' ||
+    host === 'metadata.google.internal' ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+
+  // IPv6 private/link-local blocks (fc00::/7, fe80::/10)
+  if (host.includes(':')) {
+    const first = host.split(':')[0];
+    if (first.startsWith('fc') || first.startsWith('fd') || first.startsWith('fe8') || first.startsWith('fe9') || first.startsWith('fea') || first.startsWith('feb')) {
+      return true;
+    }
+    return false;
+  }
+
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!ipv4Match) return false;
+  const [, aStr, bStr] = ipv4Match;
+  const a = Number(aStr);
+  const b = Number(bStr);
+
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 10) return true; // 10.0.0.0/8 private
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 cloud metadata / link-local
+  if (a === 0) return true; // 0.0.0.0/8
+  return false;
+}
+
+export function validateS3EndpointUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (trimmed.length > 256) {
+    throw new Error('S3 Endpoint URL не должен превышать 256 символов.');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Некорректный формат S3 Endpoint URL (пример: https://storage.yandexcloud.net).');
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('S3 Endpoint URL должен использовать протокол https:// (или http://).');
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error('Не передавайте логин/пароль внутри S3 Endpoint URL.');
+  }
+
+  if (isPrivateOrLoopbackHost(parsed.hostname)) {
+    throw new Error('Указанный S3 Endpoint хост заблокирован политикой безопасности (локальные и metadata-адреса запрещены).');
+  }
+
+  return `${parsed.protocol}//${parsed.host}${parsed.pathname === '/' ? '' : parsed.pathname}`.replace(/\/+$/, '');
+}
+
+export function validateS3BucketName(rawBucket: string): string {
+  const trimmed = rawBucket.trim();
+  if (!trimmed) return '';
+  if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(trimmed) || trimmed.includes('..')) {
+    throw new Error('Некорректное имя S3 Bucket (допустимы строчные латинские буквы, цифры, дефис и точка, 3–63 символа).');
+  }
+  return trimmed;
+}
+
+export function validateS3Region(rawRegion: string): string {
+  const trimmed = rawRegion.trim();
+  if (!trimmed) return 'ru-central1';
+  if (!/^[a-z0-9-]{2,40}$/.test(trimmed)) {
+    throw new Error('Некорректный S3 Region (например: ru-central1, ru-1, us-east-1, auto).');
+  }
+  return trimmed;
+}
+

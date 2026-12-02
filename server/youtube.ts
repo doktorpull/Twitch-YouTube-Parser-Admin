@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { addLog, db, getSettings, updateSettings } from './db.ts';
+import { headS3Object, readS3ObjectRange } from './s3.ts';
 import type { Video } from '../src/types.ts';
 
 const OAUTH_STATE_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
@@ -378,16 +379,37 @@ async function getValidAccessToken(): Promise<string | null> {
 
 export async function uploadVideoToYouTubeReal(
   video: Video,
-  resolvedFilePath: string
+  resolvedFilePath: string | null
 ): Promise<{ youtubeVideoId: string }> {
-  if (!fs.existsSync(resolvedFilePath)) {
-    throw new Error('Локальный видеофайл не найден на диске. Скачайте видео заново.');
+  const settings = getSettings();
+  const isS3 = video.storage_driver === 's3';
+  const s3Cfg = {
+    bucket: settings.s3_bucket,
+    endpoint: settings.s3_endpoint,
+    region: settings.s3_region,
+    forcePathStyle: settings.s3_force_path_style,
+  };
+
+  let totalSize = 0;
+  if (isS3) {
+    if (!video.local_path) {
+      throw new Error('Ключ S3-объекта не указан. Скачайте видео заново.');
+    }
+    const head = await headS3Object(s3Cfg, video.local_path);
+    if (!head.exists) {
+      throw new Error('Видеофайл не найден в S3-бакете. Скачайте видео заново.');
+    }
+    totalSize = head.sizeBytes;
+  } else {
+    if (!resolvedFilePath || !fs.existsSync(resolvedFilePath)) {
+      throw new Error('Локальный видеофайл не найден на диске. Скачайте видео заново.');
+    }
+    totalSize = fs.statSync(resolvedFilePath).size;
   }
 
-  const stat = fs.statSync(resolvedFilePath);
-  if (stat.size < 1024) {
+  if (totalSize < 1024) {
     throw new Error(
-      `Локальный файл слишком мал (${stat.size} байт) и не является видеофайлом. Сбросьте статус и скачайте через yt-dlp заново.`
+      `Видеофайл слишком мал (${totalSize} байт) и не является видеофайлом. Сбросьте статус и скачайте через yt-dlp заново.`
     );
   }
 
@@ -417,7 +439,7 @@ export async function uploadVideoToYouTubeReal(
       headers: {
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Length': String(stat.size),
+        'X-Upload-Content-Length': String(totalSize),
         'X-Upload-Content-Type': 'video/mp4',
       },
       body: JSON.stringify(metadata),
@@ -436,14 +458,23 @@ export async function uploadVideoToYouTubeReal(
 
   // Stream upload in 8 MiB chunks (multiple of 256 KiB required by Google Resumable Upload API)
   const chunkSize = 8 * 1024 * 1024;
-  const fd = fs.openSync(resolvedFilePath, 'r');
+  const fd = !isS3 && resolvedFilePath ? fs.openSync(resolvedFilePath, 'r') : null;
   try {
     let offset = 0;
-    while (offset < stat.size) {
-      const length = Math.min(chunkSize, stat.size - offset);
-      const buffer = Buffer.allocUnsafe(length);
-      const bytesRead = fs.readSync(fd, buffer, 0, length, offset);
-      const slice = bytesRead === length ? buffer : buffer.subarray(0, bytesRead);
+    while (offset < totalSize) {
+      const length = Math.min(chunkSize, totalSize - offset);
+      let slice: Buffer;
+      if (isS3 && video.local_path) {
+        slice = await readS3ObjectRange(s3Cfg, video.local_path, offset, offset + length - 1);
+      } else if (fd !== null) {
+        const buffer = Buffer.allocUnsafe(length);
+        const bytesRead = fs.readSync(fd, buffer, 0, length, offset);
+        slice = bytesRead === length ? buffer : buffer.subarray(0, bytesRead);
+      } else {
+        throw new Error('Источник файла для загрузки недоступен.');
+      }
+
+      const bytesRead = slice.length;
       const end = offset + bytesRead - 1;
 
       const putRes = await fetch(uploadUrl, {
@@ -451,9 +482,9 @@ export async function uploadVideoToYouTubeReal(
         headers: {
           'Content-Type': 'video/mp4',
           'Content-Length': String(bytesRead),
-          'Content-Range': `bytes ${offset}-${end}/${stat.size}`,
+          'Content-Range': `bytes ${offset}-${end}/${totalSize}`,
         },
-        body: slice,
+        body: new Uint8Array(slice),
       });
 
       if (putRes.status === 308) {
@@ -473,7 +504,9 @@ export async function uploadVideoToYouTubeReal(
       return { youtubeVideoId: uploaded.id };
     }
   } finally {
-    fs.closeSync(fd);
+    if (fd !== null) {
+      fs.closeSync(fd);
+    }
   }
 
   throw new Error('Не удалось завершить загрузку файла на YouTube.');

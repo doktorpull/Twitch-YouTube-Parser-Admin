@@ -46,9 +46,13 @@ export interface Video {
   duration_seconds: number;
   status: VideoStatus;
   local_path: string | null;
+  storage_driver?: 'local' | 's3';
   file_size_bytes: number;
+  estimated_size_bytes?: number;
   video_resolution: string | null;
   download_quality: DownloadQuality | null;
+  auto_upload: boolean | null;
+  auto_delete: boolean | null;
   local_file_status: LocalFileStatus;
   downloaded_at: string | null;
   retention_expires_at: string | null;
@@ -88,9 +92,34 @@ export interface AppSettings {
   storage_backend: 'local' | 's3';
   s3_bucket: string;
   s3_endpoint: string;
+  s3_region: string;
+  s3_force_path_style: boolean;
+  s3_credentials_configured?: boolean;
+  s3_access_key_masked?: string | null;
+  auto_upload_enabled: boolean;
+  auto_delete_after_upload: boolean;
   youtube_channel_name: string;
   youtube_oauth_connected: boolean;
   youtube_daily_quota_limit: number;
+}
+
+export interface InsufficientDiskSpaceDetails {
+  code: 'INSUFFICIENT_DISK_SPACE';
+  error: string;
+  free_bytes: number;
+  required_bytes: number;
+  recommended_min_bytes: number;
+  video_id: number;
+  video_title?: string;
+  quality: DownloadQuality;
+}
+
+export interface S3TestResult {
+  ok: boolean;
+  bucket: string;
+  endpoint: string;
+  region: string;
+  message: string;
 }
 
 export interface ActivityLog {

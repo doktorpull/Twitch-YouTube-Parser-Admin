@@ -18,7 +18,7 @@ import { OverviewView } from './components/OverviewView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { UploadsView } from './components/UploadsView.tsx';
 import { VideosView } from './components/VideosView.tsx';
-import { api, setAuthToken } from './lib/api.ts';
+import { api, InsufficientDiskSpaceError, setAuthToken } from './lib/api.ts';
 import type {
   AppSettings,
   AuthStatus,
@@ -72,6 +72,10 @@ const DEFAULT_SETTINGS_STATE: AppSettings = {
   storage_backend: 'local',
   s3_bucket: '',
   s3_endpoint: '',
+  s3_region: 'ru-central1',
+  s3_force_path_style: true,
+  auto_upload_enabled: false,
+  auto_delete_after_upload: false,
   youtube_channel_name: 'Игровой Компас — VOD Архив',
   youtube_oauth_connected: false,
   youtube_daily_quota_limit: 10000,
@@ -473,12 +477,27 @@ export default function App() {
                 showNotice('info', 'Ссылка добавлена в очередь обработки.');
                 await loadAllData({ silent: true });
               }}
+              onStartAutoQueue={async () => {
+                try {
+                  const res = await api.startAutoQueue();
+                  showNotice('info', res.message);
+                  await loadAllData({ silent: true });
+                } catch (err) {
+                  if (err instanceof InsufficientDiskSpaceError) {
+                    throw err;
+                  }
+                  showNotice('error', err instanceof Error ? err.message : 'Не удалось запустить очередь.');
+                }
+              }}
               onAdvanceVideo={async (id) => {
                 try {
                   await api.advanceVideo(id);
                   showNotice('info', 'Этап обработки видео обновлён.');
                   await loadAllData({ silent: true });
                 } catch (err) {
+                  if (err instanceof InsufficientDiskSpaceError) {
+                    throw err;
+                  }
                   showNotice('error', err instanceof Error ? err.message : 'Не удалось выполнить этап.');
                 }
               }}

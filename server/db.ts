@@ -14,6 +14,7 @@ import type {
   VideoStatus,
   YouTubePrivacy,
 } from '../src/types.ts';
+import { deleteS3Object, getS3CredentialsStatus } from './s3.ts';
 import { resolveSafeStoragePath } from './security.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -49,9 +50,13 @@ db.exec(`
     duration_seconds INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'discovered',
     local_path TEXT,
+    storage_driver TEXT NOT NULL DEFAULT 'local',
     file_size_bytes INTEGER NOT NULL DEFAULT 0,
+    estimated_size_bytes INTEGER NOT NULL DEFAULT 0,
     video_resolution TEXT,
     download_quality TEXT,
+    auto_upload INTEGER,
+    auto_delete INTEGER,
     local_file_status TEXT NOT NULL DEFAULT 'none',
     downloaded_at TEXT,
     retention_expires_at TEXT,
@@ -117,6 +122,18 @@ if (!videoColumns.some((c) => c.name === 'video_resolution')) {
 if (!videoColumns.some((c) => c.name === 'download_quality')) {
   db.exec('ALTER TABLE videos ADD COLUMN download_quality TEXT;');
 }
+if (!videoColumns.some((c) => c.name === 'storage_driver')) {
+  db.exec("ALTER TABLE videos ADD COLUMN storage_driver TEXT NOT NULL DEFAULT 'local';");
+}
+if (!videoColumns.some((c) => c.name === 'estimated_size_bytes')) {
+  db.exec('ALTER TABLE videos ADD COLUMN estimated_size_bytes INTEGER NOT NULL DEFAULT 0;');
+}
+if (!videoColumns.some((c) => c.name === 'auto_upload')) {
+  db.exec('ALTER TABLE videos ADD COLUMN auto_upload INTEGER;');
+}
+if (!videoColumns.some((c) => c.name === 'auto_delete')) {
+  db.exec('ALTER TABLE videos ADD COLUMN auto_delete INTEGER;');
+}
 
 export const DEFAULT_SETTINGS: AppSettings = {
   ai_clipping_enabled: false,
@@ -128,6 +145,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   storage_backend: 'local',
   s3_bucket: '',
   s3_endpoint: '',
+  s3_region: 'ru-central1',
+  s3_force_path_style: true,
+  auto_upload_enabled: false,
+  auto_delete_after_upload: false,
   youtube_channel_name: 'Игровой Компас — VOD Архив',
   youtube_oauth_connected: false,
   youtube_daily_quota_limit: 10000,
@@ -159,6 +180,10 @@ export function getSettings(): AppSettings {
       // Ignore malformed JSON entries
     }
   }
+  const s3Env = getS3CredentialsStatus();
+  if (!merged.s3_bucket && s3Env.envBucket) merged.s3_bucket = s3Env.envBucket;
+  if (!merged.s3_endpoint && s3Env.envEndpoint) merged.s3_endpoint = s3Env.envEndpoint;
+  if (!merged.s3_region && s3Env.envRegion) merged.s3_region = s3Env.envRegion;
   return merged;
 }
 
@@ -173,6 +198,9 @@ export function updateSettings(partial: Partial<AppSettings>): AppSettings {
     ...current,
     ...partial,
     download_quality: nextQuality,
+    s3_region: typeof partial.s3_region === 'string' && partial.s3_region.trim() ? partial.s3_region.trim() : current.s3_region || 'ru-central1',
+    s3_force_path_style:
+      partial.s3_force_path_style !== undefined ? Boolean(partial.s3_force_path_style) : current.s3_force_path_style,
     retention_days: Math.max(1, Math.min(365, Number(partial.retention_days ?? current.retention_days) || 20)),
     poll_interval_default: Math.max(5, Math.min(1440, Number(partial.poll_interval_default ?? current.poll_interval_default) || 15)),
     max_uploads_per_day: Math.max(1, Math.min(50, Number(partial.max_uploads_per_day ?? current.max_uploads_per_day) || 6)),
@@ -184,6 +212,7 @@ export function updateSettings(partial: Partial<AppSettings>): AppSettings {
   );
   const ts = nowIso();
   for (const [k, v] of Object.entries(next)) {
+    if (k === 's3_credentials_configured' || k === 's3_access_key_masked') continue;
     stmt.run(k, JSON.stringify(v), ts);
   }
   return next;
@@ -192,7 +221,15 @@ export function updateSettings(partial: Partial<AppSettings>): AppSettings {
 function seedInitialData(): void {
   const existingSettings = db.prepare('SELECT COUNT(*) AS cnt FROM settings').get() as { cnt: number };
   if (existingSettings.cnt === 0) {
-    updateSettings(DEFAULT_SETTINGS);
+    const s3Env = getS3CredentialsStatus();
+    updateSettings({
+      ...DEFAULT_SETTINGS,
+      storage_backend: process.env.STORAGE_BACKEND === 's3' ? 's3' : 'local',
+      s3_bucket: s3Env.envBucket,
+      s3_endpoint: s3Env.envEndpoint,
+      s3_region: s3Env.envRegion,
+      s3_force_path_style: s3Env.envForcePathStyle,
+    });
   }
 }
 
@@ -277,27 +314,45 @@ function purgeDemoSeedData(): void {
   ).run(nowIso());
 }
 
-export function clearTemporaryTables(): {
+export async function clearTemporaryTables(): Promise<{
   deletedVideos: number;
   deletedJobs: number;
   deletedLogs: number;
   deletedFiles: number;
-} {
+}> {
+  const settings = getSettings();
   const videosToRemove = db
-    .prepare("SELECT id, local_path FROM videos WHERE status NOT IN ('downloading', 'uploading')")
-    .all() as Array<{ id: number; local_path: string | null }>;
+    .prepare("SELECT id, local_path, storage_driver FROM videos WHERE status NOT IN ('downloading', 'uploading')")
+    .all() as Array<{ id: number; local_path: string | null; storage_driver: string | null }>;
 
   let deletedFiles = 0;
   for (const row of videosToRemove) {
     if (row.local_path) {
-      try {
-        const fullPath = resolveSafeStoragePath(STORAGE_DIR, row.local_path);
-        if (fs.existsSync(fullPath)) {
-          fs.unlinkSync(fullPath);
+      if (row.storage_driver === 's3') {
+        try {
+          await deleteS3Object(
+            {
+              bucket: settings.s3_bucket,
+              endpoint: settings.s3_endpoint,
+              region: settings.s3_region,
+              forcePathStyle: settings.s3_force_path_style,
+            },
+            row.local_path
+          );
           deletedFiles += 1;
+        } catch {
+          // ignore S3 errors during bulk clear
         }
-      } catch {
-        // ignore
+      } else {
+        try {
+          const fullPath = resolveSafeStoragePath(STORAGE_DIR, row.local_path);
+          if (fs.existsSync(fullPath)) {
+            fs.unlinkSync(fullPath);
+            deletedFiles += 1;
+          }
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -327,30 +382,53 @@ export function clearTemporaryTables(): {
 seedInitialData();
 purgeDemoSeedData();
 
-export function runRetentionCleanup(): { deletedCount: number; freedBytes: number } {
+export async function runRetentionCleanup(): Promise<{ deletedCount: number; freedBytes: number }> {
   const now = nowIso();
+  const settings = getSettings();
   const expired = db
     .prepare(
-      `SELECT id, twitch_video_id, local_path, file_size_bytes
+      `SELECT id, twitch_video_id, local_path, storage_driver, file_size_bytes
        FROM videos
        WHERE local_file_status = 'present'
          AND retention_expires_at IS NOT NULL
          AND retention_expires_at <= ?`
     )
-    .all(now) as Array<{ id: number; twitch_video_id: string; local_path: string | null; file_size_bytes: number }>;
+    .all(now) as Array<{
+      id: number;
+      twitch_video_id: string;
+      local_path: string | null;
+      storage_driver: string | null;
+      file_size_bytes: number;
+    }>;
 
   let deletedCount = 0;
   let freedBytes = 0;
 
   for (const row of expired) {
     if (row.local_path) {
-      try {
-        const fullPath = resolveSafeStoragePath(STORAGE_DIR, row.local_path);
-        if (fs.existsSync(fullPath)) {
-          fs.unlinkSync(fullPath);
+      if (row.storage_driver === 's3') {
+        try {
+          await deleteS3Object(
+            {
+              bucket: settings.s3_bucket,
+              endpoint: settings.s3_endpoint,
+              region: settings.s3_region,
+              forcePathStyle: settings.s3_force_path_style,
+            },
+            row.local_path
+          );
+        } catch {
+          // Ignore missing S3 object cleanly
         }
-      } catch {
-        // Ignore missing or external path errors cleanly
+      } else {
+        try {
+          const fullPath = resolveSafeStoragePath(STORAGE_DIR, row.local_path);
+          if (fs.existsSync(fullPath)) {
+            fs.unlinkSync(fullPath);
+          }
+        } catch {
+          // Ignore missing or external path errors cleanly
+        }
       }
     }
     db.prepare(
@@ -360,21 +438,40 @@ export function runRetentionCleanup(): { deletedCount: number; freedBytes: numbe
     ).run(now, now, row.id);
     deletedCount += 1;
     freedBytes += Number(row.file_size_bytes || 0);
-    addLog('info', 'worker-cleanup', `Автоудаление (TTL 20 дней): локальный файл ${row.twitch_video_id} удалён с диска.`);
+    addLog(
+      'info',
+      'worker-cleanup',
+      `Автоудаление (TTL ${settings.retention_days} дн.): файл ${row.twitch_video_id} удалён (${row.storage_driver === 's3' ? 'S3' : 'диск'}).`
+    );
   }
 
   return { deletedCount, freedBytes };
 }
 
-export function deleteLocalVideoFile(videoId: number): Video | null {
+export async function deleteLocalVideoFile(videoId: number): Promise<Video | null> {
   const row = db.prepare('SELECT * FROM videos WHERE id = ?').get(videoId) as Record<string, unknown> | undefined;
   if (!row) return null;
 
   const localPath = typeof row.local_path === 'string' ? row.local_path : null;
+  const storageDriver = row.storage_driver === 's3' ? 's3' : 'local';
+  const settings = getSettings();
+
   if (localPath) {
-    const fullPath = resolveSafeStoragePath(STORAGE_DIR, localPath);
-    if (fs.existsSync(fullPath)) {
-      fs.unlinkSync(fullPath);
+    if (storageDriver === 's3') {
+      await deleteS3Object(
+        {
+          bucket: settings.s3_bucket,
+          endpoint: settings.s3_endpoint,
+          region: settings.s3_region,
+          forcePathStyle: settings.s3_force_path_style,
+        },
+        localPath
+      );
+    } else {
+      const fullPath = resolveSafeStoragePath(STORAGE_DIR, localPath);
+      if (fs.existsSync(fullPath)) {
+        fs.unlinkSync(fullPath);
+      }
     }
   }
 
@@ -385,7 +482,11 @@ export function deleteLocalVideoFile(videoId: number): Video | null {
      WHERE id = ?`
   ).run(ts, ts, videoId);
 
-  addLog('info', 'admin-panel', `Локальный файл видео ${String(row.twitch_video_id)} удалён вручную администратором.`);
+  addLog(
+    'info',
+    'admin-panel',
+    `Файл видео ${String(row.twitch_video_id)} удалён вручную администратором (${storageDriver === 's3' ? 'из S3' : 'с диска'}).`
+  );
   return getVideoById(videoId);
 }
 
@@ -427,9 +528,15 @@ function mapVideoRow(row: Record<string, unknown>): Video {
     duration_seconds: Number(row.duration_seconds || 0),
     status: String(row.status) as VideoStatus,
     local_path: row.local_path ? String(row.local_path) : null,
+    storage_driver: row.storage_driver === 's3' ? 's3' : 'local',
     file_size_bytes: Number(row.file_size_bytes || 0),
+    estimated_size_bytes: Number(row.estimated_size_bytes || 0),
     video_resolution: row.video_resolution ? String(row.video_resolution) : null,
     download_quality: row.download_quality ? (String(row.download_quality) as DownloadQuality) : null,
+    auto_upload:
+      row.auto_upload === null || row.auto_upload === undefined ? null : Boolean(row.auto_upload),
+    auto_delete:
+      row.auto_delete === null || row.auto_delete === undefined ? null : Boolean(row.auto_delete),
     local_file_status: String(row.local_file_status || 'none') as LocalFileStatus,
     downloaded_at: row.downloaded_at ? String(row.downloaded_at) : null,
     retention_expires_at: row.retention_expires_at ? String(row.retention_expires_at) : null,

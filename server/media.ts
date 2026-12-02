@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { addLog, db, getSettings, getVideoById, STORAGE_DIR } from './db.ts';
+import { uploadFileToS3 } from './s3.ts';
 import { resolveSafeStoragePath, sanitizeString, validateTwitchUrl } from './security.ts';
 import type {
   DiskSpaceInfo,
@@ -457,7 +458,7 @@ export function stopDownloadJob(videoId: number): Video | null {
 
   db.prepare(
     `UPDATE videos
-     SET status = 'discovered', local_path = NULL, file_size_bytes = 0, video_resolution = NULL,
+     SET status = 'discovered', local_path = NULL, storage_driver = 'local', file_size_bytes = 0, video_resolution = NULL,
          local_file_status = 'none', downloaded_at = NULL, retention_expires_at = NULL,
          error_message = NULL, updated_at = ?
      WHERE id = ?`
@@ -467,7 +468,58 @@ export function stopDownloadJob(videoId: number): Video | null {
   return getVideoById(videoId);
 }
 
-export function startRealDownloadJob(video: Video, aiEnabled: boolean): void {
+export async function checkDiskSpaceForVideo(video: Video): Promise<{
+  ok: boolean;
+  freeBytes: number;
+  requiredBytes: number;
+  recommendedMinBytes: number;
+  quality: DownloadQuality;
+}> {
+  const settings = getSettings();
+  const quality: DownloadQuality = video.download_quality || settings.download_quality || 'best';
+  const disk = getDiskSpaceInfo();
+  const safetyReserveBytes = 256 * 1024 * 1024; // 256 MB buffer
+  const minFloorBytes = 512 * 1024 * 1024; // 512 MB minimum when size unknown
+
+  let requiredBytes = Number(video.estimated_size_bytes || 0);
+  if (requiredBytes <= 0 && video.duration_seconds > 0) {
+    const tier = QUALITY_META.find((t) => t.quality === quality) || QUALITY_META[0];
+    requiredBytes = Math.round(((tier.fallbackKbps * 1000) / 8) * video.duration_seconds);
+  }
+
+  if (requiredBytes <= 0) {
+    try {
+      const est = await estimateTwitchVideoSizes(video.source_url);
+      const matched = est.estimates.find((e) => e.quality === quality);
+      if (matched?.estimated_bytes && matched.estimated_bytes > 0) {
+        requiredBytes = matched.estimated_bytes;
+        db.prepare(
+          'UPDATE videos SET estimated_size_bytes = ?, duration_seconds = COALESCE(NULLIF(duration_seconds, 0), ?) WHERE id = ?'
+        ).run(requiredBytes, est.duration_seconds || 0, video.id);
+      }
+    } catch {
+      // Proceed with minimum floor check if Twitch metadata probe fails
+    }
+  }
+
+  const recommendedMinBytes = requiredBytes > 0 ? requiredBytes + safetyReserveBytes : minFloorBytes;
+  const diskKnown = disk.total_bytes > 0 || disk.free_bytes > 0;
+  const ok = !diskKnown || disk.free_bytes >= recommendedMinBytes;
+
+  return {
+    ok,
+    freeBytes: disk.free_bytes,
+    requiredBytes,
+    recommendedMinBytes,
+    quality,
+  };
+}
+
+export function startRealDownloadJob(
+  video: Video,
+  aiEnabled: boolean,
+  onReadyToUpload?: (videoId: number) => void
+): void {
   const settings = getSettings();
   const quality = video.download_quality || settings.download_quality || 'best';
   const formatSelector = buildYtDlpFormatSelector(quality);
@@ -604,16 +656,69 @@ export function startRealDownloadJob(video: Video, aiEnabled: boolean): void {
       const expiresAt = new Date(finishedAt.getTime() + latestSettings.retention_days * 86_400_000).toISOString();
       const nextStatus = aiEnabled ? 'downloaded' : 'ready_to_upload';
       const nextDuration = video.duration_seconds > 0 ? video.duration_seconds : probe.durationSeconds || 0;
+      let storedPath = relativeName;
+      let storageDriver: 'local' | 's3' = 'local';
+
+      if (latestSettings.storage_backend === 's3') {
+        const s3Key = `videos/${relativeName}`;
+        addLog(
+          'info',
+          'worker-download',
+          `Перенос ${relativeName} (${(stat.size / (1024 * 1024)).toFixed(1)} МБ) в S3-бакет ${latestSettings.s3_bucket || '(не указан)'}...`
+        );
+        try {
+          await uploadFileToS3(
+            {
+              bucket: latestSettings.s3_bucket,
+              endpoint: latestSettings.s3_endpoint,
+              region: latestSettings.s3_region,
+              forcePathStyle: latestSettings.s3_force_path_style,
+            },
+            finalFullPath,
+            s3Key,
+            'video/mp4'
+          );
+          try {
+            fs.unlinkSync(finalFullPath);
+          } catch {
+            // ignore unlink error
+          }
+          storedPath = s3Key;
+          storageDriver = 's3';
+        } catch (s3Err) {
+          const s3Msg = s3Err instanceof Error ? s3Err.message : 'Ошибка выгрузки в S3.';
+          db.prepare(
+            `UPDATE videos
+             SET status = 'error', local_path = ?, storage_driver = 'local', file_size_bytes = ?, video_resolution = ?, duration_seconds = ?,
+                 local_file_status = 'present', downloaded_at = ?, retention_expires_at = ?,
+                 error_message = ?, updated_at = ?
+             WHERE id = ?`
+          ).run(
+            relativeName,
+            stat.size,
+            probe.summaryLabel,
+            nextDuration,
+            finishedAt.toISOString(),
+            expiresAt,
+            `Скачано локально, но не удалось загрузить в S3: ${s3Msg}`,
+            finishedAt.toISOString(),
+            video.id
+          );
+          addLog('error', 'worker-download', `${video.twitch_video_id}: ошибка S3 — ${s3Msg}`);
+          return;
+        }
+      }
 
       db.prepare(
         `UPDATE videos
-         SET status = ?, local_path = ?, file_size_bytes = ?, video_resolution = ?, duration_seconds = ?,
+         SET status = ?, local_path = ?, storage_driver = ?, file_size_bytes = ?, video_resolution = ?, duration_seconds = ?,
              local_file_status = 'present', downloaded_at = ?, retention_expires_at = ?,
              error_message = NULL, updated_at = ?
          WHERE id = ?`
       ).run(
         nextStatus,
-        relativeName,
+        storedPath,
+        storageDriver,
         stat.size,
         probe.summaryLabel,
         nextDuration,
@@ -630,8 +735,12 @@ export function startRealDownloadJob(video: Video, aiEnabled: boolean): void {
       addLog(
         'info',
         'worker-download',
-        `Файл ${relativeName} успешно скачан (${(stat.size / (1024 * 1024)).toFixed(1)} МБ${probe.summaryLabel ? `, ${probe.summaryLabel}` : ''}).`
+        `Файл ${relativeName} успешно ${storageDriver === 's3' ? `загружен в S3 (${latestSettings.s3_bucket})` : 'скачан на диск'} (${(stat.size / (1024 * 1024)).toFixed(1)} МБ${probe.summaryLabel ? `, ${probe.summaryLabel}` : ''}).`
       );
+
+      if (nextStatus === 'ready_to_upload' && onReadyToUpload) {
+        onReadyToUpload(video.id);
+      }
     } catch (err) {
       activeDownloadProcesses.delete(video.id);
       if (downloadEntry?.cancelled) {
