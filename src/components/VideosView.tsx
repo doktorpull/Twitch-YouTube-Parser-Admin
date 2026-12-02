@@ -108,6 +108,7 @@ export function VideosView({
   const [busyVideoId, setBusyVideoId] = useState<number | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
   const [confirmDeleteFile, setConfirmDeleteFile] = useState(false);
+  const [confirmDeleteQueueId, setConfirmDeleteQueueId] = useState<number | null>(null);
   const [copiedCmdIndex, setCopiedCmdIndex] = useState<number | null>(null);
   const [fileInfo, setFileInfo] = useState<VideoFileInfo | null>(null);
   const [fileInfoLoading, setFileInfoLoading] = useState(false);
@@ -264,6 +265,20 @@ export function VideosView({
     try {
       await onDeleteLocalFile(id);
       setConfirmDeleteFile(false);
+    } finally {
+      setBusyVideoId(null);
+    }
+  }
+
+  async function handleDeleteFromQueue(id: number) {
+    setBusyVideoId(id);
+    try {
+      await onDeleteVideo(id);
+      setConfirmDeleteQueueId(null);
+      if (selectedId === id) {
+        setSelectedId(null);
+        setPreviewExpanded(false);
+      }
     } finally {
       setBusyVideoId(null);
     }
@@ -488,13 +503,44 @@ export function VideosView({
                                 type="button"
                                 disabled={busyVideoId === v.id}
                                 onClick={() => handleDeleteLocal(v.id)}
-                                title="Удалить локальный файл с диска"
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-white border border-slate-200 hover:bg-red-50 rounded-md cursor-pointer disabled:opacity-50"
+                                title="Удалить локальный файл с диска (запись останется в очереди)"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-amber-700 bg-white border border-slate-200 hover:bg-amber-50 rounded-md cursor-pointer disabled:opacity-50"
                               >
                                 <Trash2 className="w-3 h-3" />
                                 <span>Удалить файл</span>
                               </button>
                             </>
+                          )}
+                          {confirmDeleteQueueId === v.id ? (
+                            <span className="inline-flex items-center gap-1 pl-1">
+                              <button
+                                type="button"
+                                disabled={busyVideoId === v.id}
+                                onClick={() => handleDeleteFromQueue(v.id)}
+                                className="px-2 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md cursor-pointer disabled:opacity-50"
+                              >
+                                Да, удалить
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyVideoId === v.id}
+                                onClick={() => setConfirmDeleteQueueId(null)}
+                                className="px-2 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer"
+                              >
+                                Отмена
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busyVideoId === v.id}
+                              onClick={() => setConfirmDeleteQueueId(v.id)}
+                              title="Удалить видео из очереди"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-white border border-slate-200 hover:bg-red-50 rounded-md cursor-pointer disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Удалить</span>
+                            </button>
                           )}
                         </div>
                       </td>
@@ -802,13 +848,12 @@ export function VideosView({
               <div className="flex items-center gap-4">
                 <button
                   type="button"
-                  onClick={async () => {
-                    await onDeleteVideo(selectedVideo.id);
-                    setSelectedId(null);
-                  }}
-                  className="text-xs font-medium text-red-600 hover:text-red-700 cursor-pointer"
+                  disabled={busyVideoId === selectedVideo.id}
+                  onClick={() => handleDeleteFromQueue(selectedVideo.id)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:text-red-700 cursor-pointer disabled:opacity-50"
                 >
-                  Удалить из базы
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Удалить из очереди</span>
                 </button>
 
                 {selectedVideo.status !== 'discovered' &&

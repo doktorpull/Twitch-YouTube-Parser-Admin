@@ -414,7 +414,7 @@ interface ActiveDownloadEntry {
 
 const activeDownloadProcesses = new Map<number, ActiveDownloadEntry>();
 
-function cleanupPartialVideoFiles(twitchVideoId: string): void {
+export function cleanupPartialVideoFiles(twitchVideoId: string): void {
   try {
     for (const fileName of fs.readdirSync(STORAGE_DIR)) {
       if (fileName.startsWith(`${twitchVideoId}.`)) {

@@ -33,6 +33,7 @@ import {
 import { buildDockerBundleFiles, createDockerBundleZip } from './server/dockerBundle.ts';
 import { generateVideoAiPackage } from './server/gemini.ts';
 import {
+  cleanupPartialVideoFiles,
   estimateTwitchVideoSizes,
   getDiskSpaceInfo,
   getMediaCapabilities,
@@ -787,11 +788,33 @@ apiRouter.delete('/videos/:id', (req, res) => {
     res.status(404).json({ error: 'Видео не найдено.' });
     return;
   }
+  if (video.status === 'downloading') {
+    stopDownloadJob(id);
+  }
   if (video.local_file_status === 'present') {
     deleteLocalVideoFile(id);
   }
+  cleanupPartialVideoFiles(video.twitch_video_id);
+
+  if (!video.youtube_video_id) {
+    db.prepare('DELETE FROM download_archive WHERE twitch_video_id = ?').run(video.twitch_video_id);
+    try {
+      const archivePath = resolveSafeStoragePath(STORAGE_DIR, 'download-archive.txt');
+      if (fs.existsSync(archivePath)) {
+        const numericId = video.twitch_video_id.replace(/^v/, '');
+        const lines = fs
+          .readFileSync(archivePath, 'utf8')
+          .split(/\r?\n/)
+          .filter((line) => line.trim() && !line.includes(numericId));
+        fs.writeFileSync(archivePath, lines.join('\n') + (lines.length ? '\n' : ''));
+      }
+    } catch {
+      // Ignore archive rewrite errors
+    }
+  }
+
   db.prepare('DELETE FROM videos WHERE id = ?').run(id);
-  addLog('info', 'videos', `Запись о видео ${video.twitch_video_id} удалена.`);
+  addLog('info', 'videos', `Видео ${video.twitch_video_id} удалено из очереди.`);
   res.json({ deleted: true, id });
 });
 
