@@ -15,6 +15,7 @@ import type {
   YouTubePrivacy,
 } from '../src/types.ts';
 import { deleteS3Object, getS3CredentialsStatus } from './s3.ts';
+import { deleteFtpObject, getFtpCredentialsStatus } from './ftp.ts';
 import { resolveSafeStoragePath } from './security.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -147,6 +148,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
   s3_endpoint: '',
   s3_region: 'ru-central1',
   s3_force_path_style: true,
+  ftp_host: '',
+  ftp_port: 21,
+  ftp_user: '',
+  ftp_password: '',
+  ftp_secure: false,
+  ftp_remote_dir: '/twitch_videos',
+  ftp_direct_stream: true,
   auto_upload_enabled: false,
   auto_delete_after_upload: false,
   youtube_channel_name: 'Игровой Компас — VOD Архив',
@@ -184,6 +192,15 @@ export function getSettings(): AppSettings {
   if (!merged.s3_bucket && s3Env.envBucket) merged.s3_bucket = s3Env.envBucket;
   if (!merged.s3_endpoint && s3Env.envEndpoint) merged.s3_endpoint = s3Env.envEndpoint;
   if (!merged.s3_region && s3Env.envRegion) merged.s3_region = s3Env.envRegion;
+
+  const ftpEnv = getFtpCredentialsStatus();
+  if (!merged.ftp_host && ftpEnv.envHost) merged.ftp_host = ftpEnv.envHost;
+  if (!merged.ftp_port && ftpEnv.envPort) merged.ftp_port = ftpEnv.envPort;
+  if (!merged.ftp_user && ftpEnv.envUser) merged.ftp_user = ftpEnv.envUser;
+  if (!merged.ftp_remote_dir && ftpEnv.envRemoteDir) merged.ftp_remote_dir = ftpEnv.envRemoteDir;
+  merged.ftp_credentials_configured = ftpEnv.configured || Boolean(merged.ftp_host && merged.ftp_user);
+  merged.ftp_password_masked = (process.env.FTP_PASSWORD || merged.ftp_password) ? '****' : null;
+
   return merged;
 }
 
@@ -201,6 +218,10 @@ export function updateSettings(partial: Partial<AppSettings>): AppSettings {
     s3_region: typeof partial.s3_region === 'string' && partial.s3_region.trim() ? partial.s3_region.trim() : current.s3_region || 'ru-central1',
     s3_force_path_style:
       partial.s3_force_path_style !== undefined ? Boolean(partial.s3_force_path_style) : current.s3_force_path_style,
+    ftp_port: Math.max(1, Math.min(65535, Number(partial.ftp_port ?? current.ftp_port) || 21)),
+    ftp_secure: partial.ftp_secure !== undefined ? Boolean(partial.ftp_secure) : current.ftp_secure,
+    ftp_direct_stream:
+      partial.ftp_direct_stream !== undefined ? Boolean(partial.ftp_direct_stream) : current.ftp_direct_stream,
     retention_days: Math.max(1, Math.min(365, Number(partial.retention_days ?? current.retention_days) || 20)),
     poll_interval_default: Math.max(5, Math.min(1440, Number(partial.poll_interval_default ?? current.poll_interval_default) || 15)),
     max_uploads_per_day: Math.max(1, Math.min(50, Number(partial.max_uploads_per_day ?? current.max_uploads_per_day) || 6)),
@@ -212,7 +233,14 @@ export function updateSettings(partial: Partial<AppSettings>): AppSettings {
   );
   const ts = nowIso();
   for (const [k, v] of Object.entries(next)) {
-    if (k === 's3_credentials_configured' || k === 's3_access_key_masked') continue;
+    if (
+      k === 's3_credentials_configured' ||
+      k === 's3_access_key_masked' ||
+      k === 'ftp_credentials_configured' ||
+      k === 'ftp_password_masked'
+    ) {
+      continue;
+    }
     stmt.run(k, JSON.stringify(v), ts);
   }
   return next;
@@ -224,7 +252,12 @@ function seedInitialData(): void {
     const s3Env = getS3CredentialsStatus();
     updateSettings({
       ...DEFAULT_SETTINGS,
-      storage_backend: process.env.STORAGE_BACKEND === 's3' ? 's3' : 'local',
+      storage_backend:
+        process.env.STORAGE_BACKEND === 's3'
+          ? 's3'
+          : process.env.STORAGE_BACKEND === 'ftp'
+          ? 'ftp'
+          : 'local',
       s3_bucket: s3Env.envBucket,
       s3_endpoint: s3Env.envEndpoint,
       s3_region: s3Env.envRegion,
@@ -343,6 +376,23 @@ export async function clearTemporaryTables(): Promise<{
         } catch {
           // ignore S3 errors during bulk clear
         }
+      } else if (row.storage_driver === 'ftp') {
+        try {
+          await deleteFtpObject(
+            {
+              host: settings.ftp_host,
+              port: settings.ftp_port,
+              user: settings.ftp_user,
+              password: settings.ftp_password,
+              secure: settings.ftp_secure,
+              remote_dir: settings.ftp_remote_dir,
+            },
+            row.local_path
+          );
+          deletedFiles += 1;
+        } catch {
+          // ignore FTP errors during bulk clear
+        }
       } else {
         try {
           const fullPath = resolveSafeStoragePath(STORAGE_DIR, row.local_path);
@@ -420,6 +470,22 @@ export async function runRetentionCleanup(): Promise<{ deletedCount: number; fre
         } catch {
           // Ignore missing S3 object cleanly
         }
+      } else if (row.storage_driver === 'ftp') {
+        try {
+          await deleteFtpObject(
+            {
+              host: settings.ftp_host,
+              port: settings.ftp_port,
+              user: settings.ftp_user,
+              password: settings.ftp_password,
+              secure: settings.ftp_secure,
+              remote_dir: settings.ftp_remote_dir,
+            },
+            row.local_path
+          );
+        } catch {
+          // Ignore missing FTP object cleanly
+        }
       } else {
         try {
           const fullPath = resolveSafeStoragePath(STORAGE_DIR, row.local_path);
@@ -441,7 +507,7 @@ export async function runRetentionCleanup(): Promise<{ deletedCount: number; fre
     addLog(
       'info',
       'worker-cleanup',
-      `Автоудаление (TTL ${settings.retention_days} дн.): файл ${row.twitch_video_id} удалён (${row.storage_driver === 's3' ? 'S3' : 'диск'}).`
+      `Автоудаление (TTL ${settings.retention_days} дн.): файл ${row.twitch_video_id} удалён (${row.storage_driver === 's3' ? 'S3' : row.storage_driver === 'ftp' ? 'FTP' : 'диск'}).`
     );
   }
 
@@ -453,7 +519,7 @@ export async function deleteLocalVideoFile(videoId: number): Promise<Video | nul
   if (!row) return null;
 
   const localPath = typeof row.local_path === 'string' ? row.local_path : null;
-  const storageDriver = row.storage_driver === 's3' ? 's3' : 'local';
+  const storageDriver = row.storage_driver === 's3' ? 's3' : row.storage_driver === 'ftp' ? 'ftp' : 'local';
   const settings = getSettings();
 
   if (localPath) {
@@ -464,6 +530,18 @@ export async function deleteLocalVideoFile(videoId: number): Promise<Video | nul
           endpoint: settings.s3_endpoint,
           region: settings.s3_region,
           forcePathStyle: settings.s3_force_path_style,
+        },
+        localPath
+      );
+    } else if (storageDriver === 'ftp') {
+      await deleteFtpObject(
+        {
+          host: settings.ftp_host,
+          port: settings.ftp_port,
+          user: settings.ftp_user,
+          password: settings.ftp_password,
+          secure: settings.ftp_secure,
+          remote_dir: settings.ftp_remote_dir,
         },
         localPath
       );
@@ -485,7 +563,7 @@ export async function deleteLocalVideoFile(videoId: number): Promise<Video | nul
   addLog(
     'info',
     'admin-panel',
-    `Файл видео ${String(row.twitch_video_id)} удалён вручную администратором (${storageDriver === 's3' ? 'из S3' : 'с диска'}).`
+    `Файл видео ${String(row.twitch_video_id)} удалён вручную администратором (${storageDriver === 's3' ? 'из S3' : storageDriver === 'ftp' ? 'с FTP' : 'с диска'}).`
   );
   return getVideoById(videoId);
 }
@@ -528,7 +606,7 @@ function mapVideoRow(row: Record<string, unknown>): Video {
     duration_seconds: Number(row.duration_seconds || 0),
     status: String(row.status) as VideoStatus,
     local_path: row.local_path ? String(row.local_path) : null,
-    storage_driver: row.storage_driver === 's3' ? 's3' : 'local',
+    storage_driver: row.storage_driver === 's3' ? 's3' : row.storage_driver === 'ftp' ? 'ftp' : 'local',
     file_size_bytes: Number(row.file_size_bytes || 0),
     estimated_size_bytes: Number(row.estimated_size_bytes || 0),
     video_resolution: row.video_resolution ? String(row.video_resolution) : null,

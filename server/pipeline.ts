@@ -179,7 +179,10 @@ export async function triggerYouTubeUpload(
     return { started: false, error: msg };
   }
 
-  const resolved = video.storage_driver === 's3' ? null : resolveSafeStoragePath(STORAGE_DIR, video.local_path);
+  const resolved =
+    video.storage_driver === 's3' || video.storage_driver === 'ftp'
+      ? null
+      : resolveSafeStoragePath(STORAGE_DIR, video.local_path);
 
   db.prepare(`UPDATE videos SET status = 'uploading', error_message = NULL, updated_at = ? WHERE id = ?`).run(
     nowStr,
@@ -188,7 +191,9 @@ export async function triggerYouTubeUpload(
   addLog(
     'info',
     'worker-upload',
-    `Начата ${opts.isAuto ? 'автоматическая ' : ''}загрузка ${video.twitch_video_id} на YouTube (${video.storage_driver === 's3' ? 'из S3' : 'с диска'})...`
+    `Начата ${opts.isAuto ? 'автоматическая ' : ''}загрузка ${video.twitch_video_id} на YouTube (${
+      video.storage_driver === 's3' ? 'из S3' : video.storage_driver === 'ftp' ? 'с FTP' : 'с диска'
+    })...`
   );
 
   void (async () => {

@@ -46,7 +46,7 @@ export interface Video {
   duration_seconds: number;
   status: VideoStatus;
   local_path: string | null;
-  storage_driver?: 'local' | 's3';
+  storage_driver?: 'local' | 's3' | 'ftp';
   file_size_bytes: number;
   estimated_size_bytes?: number;
   video_resolution: string | null;
@@ -89,13 +89,22 @@ export interface AppSettings {
   max_uploads_per_day: number;
   youtube_default_privacy: YouTubePrivacy;
   retention_days: number;
-  storage_backend: 'local' | 's3';
+  storage_backend: 'local' | 's3' | 'ftp';
   s3_bucket: string;
   s3_endpoint: string;
   s3_region: string;
   s3_force_path_style: boolean;
   s3_credentials_configured?: boolean;
   s3_access_key_masked?: string | null;
+  ftp_host: string;
+  ftp_port: number;
+  ftp_user: string;
+  ftp_password: string;
+  ftp_secure: boolean;
+  ftp_remote_dir: string;
+  ftp_direct_stream: boolean;
+  ftp_credentials_configured?: boolean;
+  ftp_password_masked?: string | null;
   auto_upload_enabled: boolean;
   auto_delete_after_upload: boolean;
   youtube_channel_name: string;
@@ -119,6 +128,14 @@ export interface S3TestResult {
   bucket: string;
   endpoint: string;
   region: string;
+  message: string;
+}
+
+export interface FtpTestResult {
+  ok: boolean;
+  host: string;
+  port: number;
+  remoteDir: string;
   message: string;
 }
 

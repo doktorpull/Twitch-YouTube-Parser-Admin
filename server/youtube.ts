@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { addLog, db, getSettings, updateSettings } from './db.ts';
+import { headFtpObject, streamFtpFileInChunks } from './ftp.ts';
 import { headS3Object, readS3ObjectRange } from './s3.ts';
 import type { Video } from '../src/types.ts';
 
@@ -383,11 +384,20 @@ export async function uploadVideoToYouTubeReal(
 ): Promise<{ youtubeVideoId: string }> {
   const settings = getSettings();
   const isS3 = video.storage_driver === 's3';
+  const isFtp = video.storage_driver === 'ftp';
   const s3Cfg = {
     bucket: settings.s3_bucket,
     endpoint: settings.s3_endpoint,
     region: settings.s3_region,
     forcePathStyle: settings.s3_force_path_style,
+  };
+  const ftpCfg = {
+    host: settings.ftp_host,
+    port: settings.ftp_port,
+    user: settings.ftp_user,
+    password: settings.ftp_password,
+    secure: settings.ftp_secure,
+    remote_dir: settings.ftp_remote_dir,
   };
 
   let totalSize = 0;
@@ -398,6 +408,15 @@ export async function uploadVideoToYouTubeReal(
     const head = await headS3Object(s3Cfg, video.local_path);
     if (!head.exists) {
       throw new Error('Видеофайл не найден в S3-бакете. Скачайте видео заново.');
+    }
+    totalSize = head.sizeBytes;
+  } else if (isFtp) {
+    if (!video.local_path) {
+      throw new Error('Имя FTP-файла не указано. Скачайте видео заново.');
+    }
+    const head = await headFtpObject(ftpCfg, video.local_path);
+    if (!head.exists) {
+      throw new Error(`Видеофайл ${video.local_path} не найден на FTP-сервере ${settings.ftp_host}. Скачайте видео заново.`);
     }
     totalSize = head.sizeBytes;
   } else {
@@ -458,6 +477,45 @@ export async function uploadVideoToYouTubeReal(
 
   // Stream upload in 8 MiB chunks (multiple of 256 KiB required by Google Resumable Upload API)
   const chunkSize = 8 * 1024 * 1024;
+
+  if (isFtp && video.local_path) {
+    let uploadedVideoId: string | null = null;
+    await streamFtpFileInChunks(ftpCfg, video.local_path, chunkSize, async (slice, offset) => {
+      const bytesRead = slice.length;
+      const end = offset + bytesRead - 1;
+
+      const putRes = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Content-Length': String(bytesRead),
+          'Content-Range': `bytes ${offset}-${end}/${totalSize}`,
+        },
+        body: new Uint8Array(slice),
+      });
+
+      if (putRes.status === 308) {
+        return;
+      }
+
+      if (!putRes.ok) {
+        const errText = await putRes.text();
+        throw new Error(`Ошибка передачи фрагмента с FTP на YouTube (${putRes.status}): ${errText.slice(0, 240)}`);
+      }
+
+      const uploaded = (await putRes.json()) as { id?: string };
+      if (!uploaded.id) {
+        throw new Error('YouTube API завершил загрузку, но не вернул ID видео.');
+      }
+      uploadedVideoId = uploaded.id;
+    });
+
+    if (uploadedVideoId) {
+      return { youtubeVideoId: uploadedVideoId };
+    }
+    throw new Error('Не удалось завершить потоковую загрузку файла с FTP на YouTube.');
+  }
+
   const fd = !isS3 && resolvedFilePath ? fs.openSync(resolvedFilePath, 'r') : null;
   try {
     let offset = 0;

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { promisify } from 'node:util';
 import 'dotenv/config';
 import express from 'express';
@@ -55,6 +56,14 @@ import {
   headS3Object,
   testS3Connection,
 } from './server/s3.ts';
+import {
+  deleteFtpObject,
+  getFtpCredentialsStatus,
+  headFtpObject,
+  pipeFtpObjectToWritable,
+  readFtpObjectRange,
+  testFtpConnection,
+} from './server/ftp.ts';
 import {
   resolveSafeStoragePath,
   sanitizeString,
@@ -191,7 +200,7 @@ apiRouter.get('/videos/:id/stream', async (req, res) => {
     return;
   }
 
-  if (video.storage_driver === 's3') {
+  if (String(video.storage_driver) === 's3') {
     const settings = getSettings();
     const s3Cfg = {
       bucket: settings.s3_bucket,
@@ -249,6 +258,128 @@ apiRouter.get('/videos/:id/stream', async (req, res) => {
     } catch (err) {
       if (!res.headersSent) {
         res.status(502).json({ error: err instanceof Error ? err.message : 'Ошибка чтения видео из S3.' });
+      }
+      return;
+    }
+  }
+
+  if (String(video.storage_driver) === 'ftp') {
+    const settings = getSettings();
+    const ftpCfg = {
+      host: settings.ftp_host,
+      port: settings.ftp_port,
+      user: settings.ftp_user,
+      password: settings.ftp_password,
+      secure: settings.ftp_secure,
+      remote_dir: settings.ftp_remote_dir,
+    };
+    try {
+      const head = await headFtpObject(ftpCfg, video.local_path);
+      if (!head.exists || head.sizeBytes < 1024) {
+        res.status(404).json({ error: 'Файл отсутствует на FTP-сервере.' });
+        return;
+      }
+      if (req.query?.download === '1') {
+        res.setHeader('Content-Disposition', `attachment; filename="${path.basename(video.local_path)}"`);
+      }
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, no-store');
+
+      const range = req.headers.range;
+      if (range) {
+        const match = /^bytes=(\d+)-(\d*)$/.exec(range.trim());
+        if (!match) {
+          res.status(416).setHeader('Content-Range', `bytes */${head.sizeBytes}`).end();
+          return;
+        }
+        const start = Number(match[1]);
+        const hasExplicitEnd = Boolean(match[2]);
+        const end = hasExplicitEnd ? Math.min(Number(match[2]), head.sizeBytes - 1) : head.sizeBytes - 1;
+        if (start >= head.sizeBytes || start > end) {
+          res.status(416).setHeader('Content-Range', `bytes */${head.sizeBytes}`).end();
+          return;
+        }
+
+        const requestedLen = end - start + 1;
+        if (hasExplicitEnd && requestedLen <= 8 * 1024 * 1024) {
+          const buf = await readFtpObjectRange(ftpCfg, video.local_path, start, end);
+          res.writeHead(206, {
+            'Content-Range': `bytes ${start}-${start + buf.length - 1}/${head.sizeBytes}`,
+            'Content-Length': buf.length,
+            'Content-Type': 'video/mp4',
+          });
+          res.end(buf);
+          return;
+        }
+
+        const passThrough = new PassThrough();
+        let activeFtpClient: { close: () => void } | null = null;
+        let clientDisconnected = false;
+        req.on('close', () => {
+          clientDisconnected = true;
+          passThrough.destroy();
+          try {
+            activeFtpClient?.close();
+          } catch {
+            // ignore
+          }
+        });
+
+        res.writeHead(206, {
+          'Content-Range': `bytes ${start}-${head.sizeBytes - 1}/${head.sizeBytes}`,
+          'Content-Length': head.sizeBytes - start,
+          'Content-Type': 'video/mp4',
+        });
+        passThrough.pipe(res);
+
+        try {
+          await pipeFtpObjectToWritable(ftpCfg, video.local_path, passThrough, start, {
+            onClientReady: (client) => {
+              activeFtpClient = client;
+            },
+          });
+        } catch (streamErr) {
+          if (!clientDisconnected) {
+            throw streamErr;
+          }
+        }
+        return;
+      }
+
+      const passThrough = new PassThrough();
+      let activeFtpClient: { close: () => void } | null = null;
+      let clientDisconnected = false;
+      req.on('close', () => {
+        clientDisconnected = true;
+        passThrough.destroy();
+        try {
+          activeFtpClient?.close();
+        } catch {
+          // ignore
+        }
+      });
+
+      res.writeHead(200, {
+        'Content-Length': head.sizeBytes,
+        'Content-Type': 'video/mp4',
+      });
+      passThrough.pipe(res);
+
+      try {
+        await pipeFtpObjectToWritable(ftpCfg, video.local_path, passThrough, 0, {
+          onClientReady: (client) => {
+            activeFtpClient = client;
+          },
+        });
+      } catch (streamErr) {
+        if (!clientDisconnected) {
+          throw streamErr;
+        }
+      }
+      return;
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Ошибка чтения видео с FTP.' });
       }
       return;
     }
@@ -356,7 +487,7 @@ apiRouter.get('/videos/:id/file-info', async (req, res) => {
     return;
   }
 
-  if (video.storage_driver === 's3') {
+  if (String(video.storage_driver) === 's3') {
     const settings = getSettings();
     try {
       const head = await headS3Object(
@@ -414,6 +545,71 @@ apiRouter.get('/videos/:id/file-info', async (req, res) => {
         bitrate_kbps: null,
         stream_url: null,
         warning: err instanceof Error ? err.message : 'Не удалось проверить объект в S3-бакете.',
+      });
+      return;
+    }
+  }
+
+  if (String(video.storage_driver) === 'ftp') {
+    const settings = getSettings();
+    try {
+      const head = await headFtpObject(
+        {
+          host: settings.ftp_host,
+          port: settings.ftp_port,
+          user: settings.ftp_user,
+          password: settings.ftp_password,
+          secure: settings.ftp_secure,
+          remote_dir: settings.ftp_remote_dir,
+        },
+        video.local_path
+      );
+      if (!head.exists) {
+        res.json({
+          exists_on_disk: false,
+          disk_size_bytes: 0,
+          db_size_bytes: dbSize,
+          is_playable: false,
+          resolution: video.video_resolution,
+          fps: null,
+          video_codec: null,
+          audio_codec: null,
+          bitrate_kbps: null,
+          stream_url: null,
+          warning: `Файл ${video.local_path} не найден на FTP-сервере ${settings.ftp_host}.`,
+        });
+        return;
+      }
+      const auth = getAuthStatus(req);
+      const streamToken = signVideoStreamToken(id, auth.username || 'admin');
+      const isPlayable = head.sizeBytes >= 1024;
+      res.json({
+        exists_on_disk: true,
+        disk_size_bytes: head.sizeBytes,
+        db_size_bytes: dbSize,
+        is_playable: isPlayable,
+        resolution: video.video_resolution,
+        fps: null,
+        video_codec: 'MP4 (FTP)',
+        audio_codec: null,
+        bitrate_kbps: null,
+        stream_url: isPlayable ? `/twitch/api/videos/${id}/stream?token=${encodeURIComponent(streamToken)}` : null,
+        warning: null,
+      });
+      return;
+    } catch (err) {
+      res.json({
+        exists_on_disk: false,
+        disk_size_bytes: 0,
+        db_size_bytes: dbSize,
+        is_playable: false,
+        resolution: video.video_resolution,
+        fps: null,
+        video_codec: null,
+        audio_codec: null,
+        bitrate_kbps: null,
+        stream_url: null,
+        warning: err instanceof Error ? err.message : 'Не удалось проверить файл на FTP.',
       });
       return;
     }
@@ -1070,10 +1266,13 @@ apiRouter.post('/youtube/oauth/disconnect', (_req, res) => {
 
 apiRouter.get('/settings', (_req, res) => {
   const s3Creds = getS3CredentialsStatus();
+  const ftpCreds = getFtpCredentialsStatus();
   res.json({
     ...getSettings(),
     s3_credentials_configured: s3Creds.configured,
     s3_access_key_masked: s3Creds.accessKeyMasked,
+    ftp_credentials_configured: ftpCreds.configured,
+    ftp_password_masked: ftpCreds.userMasked ? '****' : null,
   });
 });
 
@@ -1081,7 +1280,14 @@ apiRouter.put('/settings', (req, res) => {
   try {
     const body = req.body || {};
     const allowedQualities: DownloadQuality[] = ['best', '1080p', '720p', '480p', '360p'];
-    const nextBackend = body.storage_backend === 's3' ? 's3' : body.storage_backend === 'local' ? 'local' : undefined;
+    const nextBackend =
+      body.storage_backend === 's3'
+        ? 's3'
+        : body.storage_backend === 'ftp'
+        ? 'ftp'
+        : body.storage_backend === 'local'
+        ? 'local'
+        : undefined;
 
     const validatedBucket =
       typeof body.s3_bucket === 'string' ? validateS3BucketName(body.s3_bucket) : undefined;
@@ -1089,6 +1295,11 @@ apiRouter.put('/settings', (req, res) => {
       typeof body.s3_endpoint === 'string' ? validateS3EndpointUrl(body.s3_endpoint) : undefined;
     const validatedRegion =
       typeof body.s3_region === 'string' ? validateS3Region(body.s3_region) : undefined;
+
+    const validatedFtpPassword =
+      typeof body.ftp_password === 'string' && body.ftp_password.trim() && body.ftp_password !== '****'
+        ? body.ftp_password.trim()
+        : undefined;
 
     const updated = updateSettings({
       ai_clipping_enabled: body.ai_clipping_enabled !== undefined ? Boolean(body.ai_clipping_enabled) : undefined,
@@ -1105,6 +1316,14 @@ apiRouter.put('/settings', (req, res) => {
       s3_region: validatedRegion,
       s3_force_path_style:
         body.s3_force_path_style !== undefined ? Boolean(body.s3_force_path_style) : undefined,
+      ftp_host: typeof body.ftp_host === 'string' ? sanitizeString(body.ftp_host, 128) : undefined,
+      ftp_port: body.ftp_port !== undefined ? Number(body.ftp_port) : undefined,
+      ftp_user: typeof body.ftp_user === 'string' ? sanitizeString(body.ftp_user, 64) : undefined,
+      ...(validatedFtpPassword ? { ftp_password: validatedFtpPassword } : {}),
+      ftp_secure: body.ftp_secure !== undefined ? Boolean(body.ftp_secure) : undefined,
+      ftp_remote_dir: typeof body.ftp_remote_dir === 'string' ? sanitizeString(body.ftp_remote_dir, 200) : undefined,
+      ftp_direct_stream:
+        body.ftp_direct_stream !== undefined ? Boolean(body.ftp_direct_stream) : undefined,
       auto_upload_enabled:
         body.auto_upload_enabled !== undefined ? Boolean(body.auto_upload_enabled) : undefined,
       auto_delete_after_upload:
@@ -1116,6 +1335,7 @@ apiRouter.put('/settings', (req, res) => {
         body.youtube_daily_quota_limit !== undefined ? Number(body.youtube_daily_quota_limit) : undefined,
     });
     const s3Creds = getS3CredentialsStatus();
+    const ftpCreds = getFtpCredentialsStatus();
     addLog(
       'info',
       'settings',
@@ -1125,9 +1345,11 @@ apiRouter.put('/settings', (req, res) => {
       ...updated,
       s3_credentials_configured: s3Creds.configured,
       s3_access_key_masked: s3Creds.accessKeyMasked,
+      ftp_credentials_configured: ftpCreds.configured,
+      ftp_password_masked: ftpCreds.userMasked ? '****' : null,
     });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Некорректные настройки S3.' });
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Некорректные настройки хранилища.' });
   }
 });
 
@@ -1146,6 +1368,25 @@ apiRouter.post('/system/s3-test', async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Ошибка проверки S3.' });
+  }
+});
+
+apiRouter.post('/system/ftp-test', async (req, res) => {
+  try {
+    const current = getSettings();
+    const body = req.body || {};
+    const result = await testFtpConnection({
+      host: typeof body.ftp_host === 'string' && body.ftp_host.trim() ? body.ftp_host : current.ftp_host,
+      port: body.ftp_port !== undefined ? Number(body.ftp_port) : current.ftp_port,
+      user: typeof body.ftp_user === 'string' && body.ftp_user.trim() ? body.ftp_user : current.ftp_user,
+      password: typeof body.ftp_password === 'string' && body.ftp_password.trim() && body.ftp_password !== '****' ? body.ftp_password : current.ftp_password,
+      secure: body.ftp_secure !== undefined ? Boolean(body.ftp_secure) : current.ftp_secure,
+      remote_dir: typeof body.ftp_remote_dir === 'string' && body.ftp_remote_dir.trim() ? body.ftp_remote_dir : current.ftp_remote_dir,
+    });
+    addLog('info', 'settings', result.message);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Ошибка проверки FTP.' });
   }
 });
 

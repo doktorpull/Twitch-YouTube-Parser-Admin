@@ -15,6 +15,8 @@ export function SettingsView({ settings, authStatus, onSave, onClearTemporary }:
   const [saving, setSaving] = useState(false);
   const [testingS3, setTestingS3] = useState(false);
   const [s3TestResult, setS3TestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [testingFtp, setTestingFtp] = useState(false);
+  const [ftpTestResult, setFtpTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
 
@@ -186,13 +188,163 @@ export function SettingsView({ settings, authStatus, onSave, onClearTemporary }:
             <label className="block text-xs font-medium text-slate-700 mb-1">Бэкенд хранения файлов</label>
             <select
               value={form.storage_backend}
-              onChange={(e) => setForm({ ...form, storage_backend: e.target.value as 'local' | 's3' })}
-              className="w-full sm:w-64 px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-violet-600"
+              onChange={(e) => setForm({ ...form, storage_backend: e.target.value as 'local' | 's3' | 'ftp' })}
+              className="w-full sm:w-96 px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-violet-600"
             >
               <option value="local">Локальный Docker Volume (/data/videos)</option>
               <option value="s3">S3-совместимое хранилище</option>
+              <option value="ftp">FTP / FTPS сервер (хостинг до 200 ГБ)</option>
             </select>
           </div>
+
+          {form.storage_backend === 'ftp' && (
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">FTP Host (адрес сервера)</label>
+                  <input
+                    type="text"
+                    value={form.ftp_host}
+                    onChange={(e) => setForm({ ...form, ftp_host: e.target.value })}
+                    placeholder="ftp.myhosting.com или 192.168.1.50"
+                    className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">FTP Port</label>
+                  <input
+                    type="number"
+                    value={form.ftp_port || 21}
+                    onChange={(e) => setForm({ ...form, ftp_port: Number(e.target.value) })}
+                    placeholder="21"
+                    className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">FTP Username (пользователь)</label>
+                  <input
+                    type="text"
+                    value={form.ftp_user}
+                    onChange={(e) => setForm({ ...form, ftp_user: e.target.value })}
+                    placeholder="u12345_twitch"
+                    className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">FTP Password (пароль)</label>
+                  <input
+                    type="password"
+                    value={form.ftp_password}
+                    onChange={(e) => setForm({ ...form, ftp_password: e.target.value })}
+                    placeholder={settings.ftp_password_masked || '••••••••'}
+                    className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Директория на сервере</label>
+                  <input
+                    type="text"
+                    value={form.ftp_remote_dir || '/twitch_videos'}
+                    onChange={(e) => setForm({ ...form, ftp_remote_dir: e.target.value })}
+                    placeholder="/twitch_videos"
+                    className="w-full px-3 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2.5">
+                <label className="flex items-start gap-2 text-xs text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.ftp_direct_stream ?? true}
+                    onChange={(e) => setForm({ ...form, ftp_direct_stream: e.target.checked })}
+                    className="mt-0.5 rounded border-slate-300 text-violet-700 focus:ring-violet-600"
+                  />
+                  <span>
+                    <span className="font-medium">Скачивать напрямую на FTP-сервер (потоково, не занимать диск VPS)</span>
+                    <span className="block text-[11px] text-slate-500 mt-0.5 leading-relaxed">
+                      Видеопоток с Twitch транслируется через <code className="font-mono">ffmpeg</code> сразу на FTP-хостинг (0 байт на диске VPS), а публикация на YouTube также идёт напрямую потоком с FTP.
+                    </span>
+                  </span>
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.ftp_secure ?? false}
+                    onChange={(e) => setForm({ ...form, ftp_secure: e.target.checked })}
+                    className="rounded border-slate-300 text-violet-700 focus:ring-violet-600"
+                  />
+                  <span>Использовать FTP через TLS (FTPS)</span>
+                </label>
+              </div>
+
+              <div className="p-3 bg-white border border-slate-200 rounded-lg text-xs space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-slate-800 flex items-center gap-1.5">
+                    {settings.ftp_credentials_configured || form.ftp_host ? (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>FTP настроен для подключения к {form.ftp_host || 'серверу'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
+                        <span>FTP-параметры не заполнены</span>
+                      </>
+                    )}
+                  </span>
+
+                  <button
+                    type="button"
+                    disabled={testingFtp || !form.ftp_host.trim() || !form.ftp_user.trim()}
+                    onClick={async () => {
+                      setTestingFtp(true);
+                      setFtpTestResult(null);
+                      try {
+                        const res = await api.testFtpConnection({
+                          ftp_host: form.ftp_host,
+                          ftp_port: form.ftp_port || 21,
+                          ftp_user: form.ftp_user,
+                          ftp_password: form.ftp_password,
+                          ftp_secure: form.ftp_secure ?? false,
+                          ftp_remote_dir: form.ftp_remote_dir || '/twitch_videos',
+                        });
+                        setFtpTestResult({ ok: true, text: res.message });
+                      } catch (err) {
+                        setFtpTestResult({
+                          ok: false,
+                          text: err instanceof Error ? err.message : 'Не удалось подключиться к FTP.',
+                        });
+                      } finally {
+                        setTestingFtp(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-violet-700 bg-violet-50 border border-violet-200 hover:bg-violet-100 rounded-md cursor-pointer disabled:opacity-50"
+                  >
+                    <Cloud className="w-3.5 h-3.5" />
+                    <span>{testingFtp ? 'Проверка...' : 'Проверить подключение по FTP'}</span>
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-slate-500 leading-relaxed">
+                  Оптимально для хостинга с 200 ГБ: при включённой потоковой записи место на VPS вообще не расходуется (проверка свободного места на VPS отключается). Если галочку снять, файл сначала скачается на диск VPS, затем выгрузится на FTP и удалится с VPS.
+                </p>
+
+                {ftpTestResult && (
+                  <div
+                    className={`p-2.5 rounded border text-xs ${
+                      ftpTestResult.ok
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-red-50 border-red-200 text-red-800'
+                    }`}
+                  >
+                    {ftpTestResult.text}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {form.storage_backend === 's3' && (
             <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-4">

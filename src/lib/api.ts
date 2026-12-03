@@ -9,6 +9,7 @@ import type {
   InsufficientDiskSpaceDetails,
   MediaCapabilities,
   S3TestResult,
+  FtpTestResult,
   UploadJob,
   Video,
   VideoEstimateResponse,
@@ -184,6 +185,18 @@ export const api = {
     s3_force_path_style: boolean;
   }) =>
     request<S3TestResult>('/system/s3-test', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  testFtpConnection: (data: {
+    ftp_host: string;
+    ftp_port: number;
+    ftp_user: string;
+    ftp_password: string;
+    ftp_secure: boolean;
+    ftp_remote_dir: string;
+  }) =>
+    request<FtpTestResult>('/system/ftp-test', {
       method: 'POST',
       body: JSON.stringify(data),
     }),

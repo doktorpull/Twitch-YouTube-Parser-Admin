@@ -534,10 +534,21 @@ export function VideosView({
                               {v.storage_driver === 's3' && (
                                 <span className="font-mono font-semibold text-violet-700 mr-1.5">S3</span>
                               )}
+                              {v.storage_driver === 'ftp' && (
+                                <span className="font-mono font-semibold text-sky-700 mr-1.5">FTP</span>
+                              )}
                               <span className="font-mono">{formatBytes(v.file_size_bytes)}</span>
                               <span aria-hidden="true" className="mx-1.5 text-slate-400">·</span>
                               <span className={daysLeft !== null && daysLeft <= 3 ? 'text-amber-700 font-medium' : 'text-slate-500'}>
-                                {daysLeft !== null ? (daysLeft > 0 ? `осталось ${daysLeft} дн.` : 'истекает') : v.storage_driver === 's3' ? 'в S3' : 'на диске'}
+                                {daysLeft !== null
+                                  ? daysLeft > 0
+                                    ? `осталось ${daysLeft} дн.`
+                                    : 'истекает'
+                                  : v.storage_driver === 's3'
+                                  ? 'в S3'
+                                  : v.storage_driver === 'ftp'
+                                  ? 'на FTP'
+                                  : 'на диске'}
                               </span>
                             </div>
                             {v.video_resolution && (
@@ -726,12 +737,21 @@ export function VideosView({
                 <div className="space-y-3 text-xs text-slate-600">
                   <div className="font-mono bg-slate-50 border border-slate-200 rounded px-3 py-2 text-slate-800 flex flex-wrap items-center justify-between gap-2">
                     <span>
-                      {selectedVideo.storage_driver === 's3' ? `s3://${settings.s3_bucket || 'bucket'}/` : ''}
+                      {selectedVideo.storage_driver === 's3'
+                        ? `s3://${settings.s3_bucket || 'bucket'}/`
+                        : selectedVideo.storage_driver === 'ftp'
+                        ? `ftp://${settings.ftp_host || 'ftp'}${settings.ftp_remote_dir || '/twitch_videos'}/`
+                        : ''}
                       {selectedVideo.local_path}
                     </span>
                     {fileInfo && (
                       <span className="text-[11px] text-slate-500">
-                        {selectedVideo.storage_driver === 's3' ? 'В S3' : 'На диске'}: {formatBytes(fileInfo.disk_size_bytes)}
+                        {selectedVideo.storage_driver === 's3'
+                          ? 'В S3'
+                          : selectedVideo.storage_driver === 'ftp'
+                          ? 'На FTP'
+                          : 'На диске'}
+                        : {formatBytes(fileInfo.disk_size_bytes)}
                         {fileInfo.resolution ? ` · ${fileInfo.resolution}` : ''}
                         {fileInfo.fps ? ` @ ${fileInfo.fps}fps` : ''}
                         {fileInfo.video_codec ? ` (${fileInfo.video_codec.toUpperCase()})` : ''}
@@ -802,7 +822,13 @@ export function VideosView({
                       className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span>Удалить локальный файл с диска</span>
+                      <span>
+                        {selectedVideo.storage_driver === 's3'
+                          ? 'Удалить объект из S3'
+                          : selectedVideo.storage_driver === 'ftp'
+                          ? 'Удалить файл с FTP'
+                          : 'Удалить локальный файл с диска'}
+                      </span>
                     </button>
                   ) : (
                     <div className="flex items-center gap-2">
@@ -1081,17 +1107,28 @@ export function VideosView({
 
               {/* Disk capacity & estimated size panel */}
               <div className="border border-slate-200 rounded-lg p-3.5 bg-slate-50 space-y-2.5">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-medium text-slate-700 flex items-center gap-1.5">
-                    <HardDrive className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Место на диске сервера</span>
-                  </span>
-                  <span className="font-mono text-slate-900 tabular-nums">
-                    {diskInfo
-                      ? `Свободно ${formatBytes(diskInfo.free_bytes)}${diskInfo.total_bytes > 0 ? ` из ${formatBytes(diskInfo.total_bytes)}` : ''}`
-                      : 'Проверка...'}
-                  </span>
-                </div>
+                {settings.storage_backend === 'ftp' && settings.ftp_direct_stream ? (
+                  <div className="flex items-start justify-between gap-2 text-xs">
+                    <span className="font-medium text-sky-900">
+                      Прямая запись на FTP ({settings.ftp_host || 'сервер не указан'})
+                    </span>
+                    <span className="text-[11px] font-medium text-sky-700 shrink-0">
+                      Диск VPS не используется
+                    </span>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-medium text-slate-700 flex items-center gap-1.5">
+                      <HardDrive className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Место на диске сервера</span>
+                    </span>
+                    <span className="font-mono text-slate-900 tabular-nums">
+                      {diskInfo
+                        ? `Свободно ${formatBytes(diskInfo.free_bytes)}${diskInfo.total_bytes > 0 ? ` из ${formatBytes(diskInfo.total_bytes)}` : ''}`
+                        : 'Проверка...'}
+                    </span>
+                  </div>
+                )}
 
                 {estimating && (
                   <div className="text-xs text-slate-500">
@@ -1138,7 +1175,8 @@ export function VideosView({
                     ]
                   ).map((opt) => {
                     const selected = newQuality === opt.quality;
-                    const doesNotFit = opt.fits_on_disk === false;
+                    const isDirectFtp = settings.storage_backend === 'ftp' && settings.ftp_direct_stream;
+                    const doesNotFit = !isDirectFtp && opt.fits_on_disk === false;
                     return (
                       <label
                         key={opt.quality}
@@ -1171,10 +1209,10 @@ export function VideosView({
                                 {opt.is_exact ? '' : '~'}
                                 {formatBytes(opt.estimated_bytes)}
                               </span>
-                              {opt.fits_on_disk === true && (
+                              {!isDirectFtp && opt.fits_on_disk === true && (
                                 <span className="text-[11px] text-emerald-700 font-sans font-medium">Влезет</span>
                               )}
-                              {opt.fits_on_disk === false && (
+                              {!isDirectFtp && opt.fits_on_disk === false && (
                                 <span className="text-[11px] text-red-700 font-sans font-medium">Не хватит места</span>
                               )}
                             </>
@@ -1188,7 +1226,15 @@ export function VideosView({
                 </div>
 
                 {(() => {
+                  const isDirectFtp = settings.storage_backend === 'ftp' && settings.ftp_direct_stream;
                   const chosen = estimate?.estimates.find((item) => item.quality === newQuality);
+                  if (isDirectFtp) {
+                    return (
+                      <div className="mt-2.5 p-2.5 text-xs text-sky-900 bg-sky-50 border border-sky-200 rounded-lg leading-relaxed">
+                        Включена потоковая запись напрямую на FTP ({settings.ftp_host || 'не указан'}). Видео не будет сохраняться на диск VPS, а публикация на YouTube пойдёт напрямую с FTP.
+                      </div>
+                    );
+                  }
                   if (!chosen || chosen.estimated_bytes === null || !diskInfo) return null;
                   if (chosen.fits_on_disk === false) {
                     return (
