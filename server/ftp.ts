@@ -82,7 +82,10 @@ export function resolveEffectiveFtpConfig(cfg?: FtpConfigInput): {
   return { host, port, user, password, secure, remoteDir };
 }
 
-export async function createConnectedFtpClient(cfg?: FtpConfigInput): Promise<{
+export async function createConnectedFtpClient(
+  cfg?: FtpConfigInput,
+  timeoutMs = 120_000
+): Promise<{
   client: Client;
   remoteDir: string;
   effective: ReturnType<typeof resolveEffectiveFtpConfig>;
@@ -95,7 +98,7 @@ export async function createConnectedFtpClient(cfg?: FtpConfigInput): Promise<{
     throw new Error('Укажите FTP Username (пользователя) в настройках.');
   }
 
-  const client = new Client(120_000);
+  const client = new Client(timeoutMs);
   client.ftp.verbose = false;
 
   try {
@@ -111,9 +114,18 @@ export async function createConnectedFtpClient(cfg?: FtpConfigInput): Promise<{
     return { client, remoteDir: effective.remoteDir, effective };
   } catch (err) {
     client.close();
-    throw new Error(
-      `Не удалось подключиться к FTP ${effective.host}:${effective.port}: ${err instanceof Error ? err.message : 'unknown'}`
-    );
+    const rawMsg = err instanceof Error ? err.message : 'unknown';
+    const low = rawMsg.toLowerCase();
+    let hint = '';
+    if (low.includes('timeout')) {
+      hint = ' Сервер не ответил вовремя — проверьте адрес, порт 21, файрвол VPS и попробуйте отключить FTPS (TLS).';
+    } else if (
+      effective.secure &&
+      (low.includes('tls') || low.includes('ssl') || low.includes('cert') || low.includes('altname') || low.includes('self-signed'))
+    ) {
+      hint = ' Ошибка TLS/SSL сертификата FTPS — попробуйте снять галочку «Использовать FTP через TLS (FTPS)».';
+    }
+    throw new Error(`Не удалось подключиться к FTP ${effective.host}:${effective.port}: ${rawMsg}.${hint}`);
   }
 }
 
@@ -124,16 +136,23 @@ export async function testFtpConnection(cfg?: FtpConfigInput): Promise<{
   remoteDir: string;
   message: string;
 }> {
-  const { client, remoteDir, effective } = await createConnectedFtpClient(cfg);
+  const { client, remoteDir, effective } = await createConnectedFtpClient(cfg, 12_000);
   try {
-    const list = await client.list();
-    return {
-      ok: true,
-      host: effective.host,
-      port: effective.port,
-      remoteDir,
-      message: `FTP-подключение успешно установлено. Удаленная директория "${remoteDir}" доступна (файлов: ${list.length}).`,
-    };
+    try {
+      const list = await client.list();
+      return {
+        ok: true,
+        host: effective.host,
+        port: effective.port,
+        remoteDir,
+        message: `FTP-подключение успешно установлено. Удаленная директория "${remoteDir}" доступна (файлов: ${list.length}).`,
+      };
+    } catch (listErr) {
+      const raw = listErr instanceof Error ? listErr.message : 'unknown';
+      throw new Error(
+        `Авторизация и переход в "${remoteDir}" прошли успешно, но пассивный канал данных (PASV/LIST) не ответил: ${raw}. Попробуйте отключить «Использовать FTP через TLS (FTPS)» или разрешить исходящие пассивные порты на VPS.`
+      );
+    }
   } finally {
     client.close();
   }

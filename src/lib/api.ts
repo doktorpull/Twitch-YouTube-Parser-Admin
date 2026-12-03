@@ -46,10 +46,18 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
 
-  const res = await fetch(`/twitch/api${path}`, {
-    ...init,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`/twitch/api${path}`, {
+      ...init,
+      headers,
+    });
+  } catch (networkErr) {
+    const raw = networkErr instanceof Error ? networkErr.message : 'Failed to fetch';
+    throw new Error(
+      `Не удалось получить ответ от сервера (${raw}). Возможные причины: бэкенд не перезапущен/упал на VPS или Nginx закрыл соединение по таймауту (60 сек).`
+    );
+  }
 
   if (!res.ok) {
     let errorMessage = `Ошибка сервера (${res.status})`;
