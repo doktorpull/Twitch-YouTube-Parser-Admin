@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Lock, Server, ShieldCheck } from 'lucide-react';
+import { Lock } from 'lucide-react';
 import { api } from '../lib/api.ts';
 import type { AuthStatus } from '../types.ts';
 
@@ -39,44 +39,23 @@ export function AuthGate({ authStatus, onAuthenticated }: AuthGateProps) {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-      <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-8">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6 text-slate-900 dark:text-slate-100">
+      <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 shadow-sm">
         <div className="mb-6">
-          <div className="flex items-center gap-2.5 text-slate-900 mb-2">
-            <Lock className="w-5 h-5 text-violet-700 shrink-0" />
+          <div className="flex items-center gap-2.5 text-slate-900 dark:text-slate-100 mb-2">
+            <Lock className="w-5 h-5 text-violet-700 dark:text-violet-400 shrink-0" />
             <h1 className="text-xl font-bold tracking-tight">
               {isSetupMode ? 'Настройка доступа к админке' : 'Вход в панель управления'}
             </h1>
           </div>
-          <p className="text-sm text-slate-600 leading-relaxed">
+          <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
             igrovoikompas.ru/twitch/ — автономный парсер Twitch → YouTube.
-          </p>
-        </div>
-
-        <div className="mb-6 p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 space-y-1.5">
-          <div className="flex items-center gap-2 font-medium text-slate-800">
-            {authStatus.source === 'server_file' || authStatus.source === 'server_env' ? (
-              <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
-            ) : (
-              <Server className="w-4 h-4 text-slate-700 shrink-0" />
-            )}
-            <span>
-              {authStatus.source === 'server_file' && 'Источник: закрытый серверный файл учётных данных'}
-              {authStatus.source === 'server_env' && 'Источник: закрытые переменные окружения сервера'}
-              {authStatus.source === 'preview_setup' && 'Источник: серверное хранилище (переопределяется файлом .env)'}
-              {authStatus.source === 'unconfigured' && 'Серверный файл секретов ещё не задан'}
-            </span>
-          </div>
-          <p className="leading-relaxed">
-            {isSetupMode
-              ? 'Задайте логин и пароль для предпросмотра. На VPS учётные данные хранятся в закрытом файле secrets/admin.env с правами 600 (вне доступа Nginx).'
-              : 'Проверка выполняется на сервере через scrypt без сохранения пароля в браузере.'}
           </p>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label htmlFor="admin-username" className="block text-sm font-medium text-slate-700 mb-1.5">
+            <label htmlFor="admin-username" className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">
               Логин администратора
             </label>
             <input
@@ -86,13 +65,13 @@ export function AuthGate({ authStatus, onAuthenticated }: AuthGateProps) {
               autoComplete="username"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-violet-600 focus:border-transparent"
+              className="w-full px-3.5 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-600 focus:border-transparent placeholder:text-slate-400"
               placeholder="admin"
             />
           </div>
 
           <div>
-            <label htmlFor="admin-password" className="block text-sm font-medium text-slate-700 mb-1.5">
+            <label htmlFor="admin-password" className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">
               Пароль
             </label>
             <input
@@ -102,14 +81,14 @@ export function AuthGate({ authStatus, onAuthenticated }: AuthGateProps) {
               autoComplete={isSetupMode ? 'new-password' : 'current-password'}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-violet-600 focus:border-transparent"
+              className="w-full px-3.5 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-600 focus:border-transparent placeholder:text-slate-400"
               placeholder={isSetupMode ? 'Минимум 8 символов' : 'Введите пароль'}
             />
           </div>
 
           {isSetupMode && (
             <div>
-              <label htmlFor="admin-password-confirm" className="block text-sm font-medium text-slate-700 mb-1.5">
+              <label htmlFor="admin-password-confirm" className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                 Подтверждение пароля
               </label>
               <input
@@ -119,14 +98,14 @@ export function AuthGate({ authStatus, onAuthenticated }: AuthGateProps) {
                 autoComplete="new-password"
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
-                className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-violet-600 focus:border-transparent"
+                className="w-full px-3.5 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-600 focus:border-transparent placeholder:text-slate-400"
                 placeholder="Повторите пароль"
               />
             </div>
           )}
 
           {error && (
-            <div className="p-3 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg">
+            <div className="p-3 text-sm text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg">
               {error}
             </div>
           )}

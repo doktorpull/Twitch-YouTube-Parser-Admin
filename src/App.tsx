@@ -5,9 +5,11 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  Moon,
   Radio,
   RefreshCw,
   Settings as SettingsIcon,
+  Sun,
   UploadCloud,
   X,
 } from 'lucide-react';
@@ -92,6 +94,18 @@ const DEFAULT_SETTINGS_STATE: AppSettings = {
 export default function App() {
   const [route, setRoute] = useState<RouteKey>(() => parseRouteFromPath(window.location.pathname));
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    return localStorage.getItem('twitch_admin_dark') === 'true';
+  });
+
+  useEffect(() => {
+    localStorage.setItem('twitch_admin_dark', String(darkMode));
+    if (darkMode) {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+  }, [darkMode]);
 
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
@@ -262,17 +276,17 @@ export default function App() {
   ];
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex w-64 shrink-0 bg-white border-r border-slate-200 flex-col">
-        <div className="h-14 px-5 border-b border-slate-200 flex items-center">
+      <aside className="hidden lg:flex w-64 shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex-col">
+        <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center">
           <a
             href="/twitch/"
             onClick={(e) => {
               e.preventDefault();
               navigate('overview');
             }}
-            className="text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap"
+            className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap"
           >
             igrovoikompas / twitch
           </a>
@@ -289,27 +303,27 @@ export default function App() {
                 onClick={() => navigate(item.key)}
                 className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
                   active
-                    ? 'bg-violet-50 text-violet-900'
-                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                    ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-900 dark:text-violet-200'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
-                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-violet-700' : 'text-slate-400'}`} />
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-violet-700 dark:text-violet-400' : 'text-slate-400 dark:text-slate-500'}`} />
                 <span>{item.label}</span>
               </button>
             );
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 flex items-center justify-between gap-2 text-xs">
+        <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
           <div className="truncate">
-            <div className="font-medium text-slate-900 truncate">{authStatus.username}</div>
-            <div className="text-slate-500">Администратор</div>
+            <div className="font-medium text-slate-900 dark:text-slate-100 truncate">{authStatus.username}</div>
+            <div className="text-slate-500 dark:text-slate-400">Администратор</div>
           </div>
           <button
             type="button"
             onClick={handleLogout}
             title="Выйти"
-            className="p-1.5 text-slate-500 hover:text-slate-900 rounded-md hover:bg-slate-100 cursor-pointer shrink-0"
+            className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
           >
             <LogOut className="w-4 h-4" />
           </button>
@@ -319,13 +333,13 @@ export default function App() {
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden bg-slate-950/40 flex">
-          <aside className="w-64 bg-white h-full border-r border-slate-200 flex flex-col">
-            <div className="h-14 px-5 border-b border-slate-200 flex items-center justify-between">
-              <span className="text-sm font-bold text-slate-900">igrovoikompas / twitch</span>
+          <aside className="w-64 bg-white dark:bg-slate-900 h-full border-r border-slate-200 dark:border-slate-800 flex flex-col">
+            <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <span className="text-sm font-bold text-slate-900 dark:text-slate-100">igrovoikompas / twitch</span>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
-                className="p-1 text-slate-500 cursor-pointer"
+                className="p-1 text-slate-500 dark:text-slate-400 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -340,7 +354,7 @@ export default function App() {
                     type="button"
                     onClick={() => navigate(item.key)}
                     className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-lg cursor-pointer ${
-                      active ? 'bg-violet-50 text-violet-900' : 'text-slate-600'
+                      active ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-900 dark:text-violet-200' : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     <Icon className="w-4 h-4 shrink-0" />
@@ -349,9 +363,9 @@ export default function App() {
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-slate-200 flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-800">{authStatus.username}</span>
-              <button type="button" onClick={handleLogout} className="text-slate-600 cursor-pointer">
+            <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+              <span className="font-medium text-slate-800 dark:text-slate-200">{authStatus.username}</span>
+              <button type="button" onClick={handleLogout} className="text-slate-600 dark:text-slate-400 cursor-pointer">
                 Выйти
               </button>
             </div>
@@ -361,31 +375,42 @@ export default function App() {
 
       {/* Main Content Shell */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-14 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4">
+        <header className="h-14 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-1.5 text-slate-600 hover:text-slate-900 cursor-pointer"
+              className="lg:hidden p-1.5 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
               aria-label="Открыть меню"
             >
               <Menu className="w-5 h-5" />
             </button>
             <div className="flex items-center gap-2 text-sm truncate">
-              <span className="text-slate-400 hidden sm:inline">igrovoikompas.ru / twitch /</span>
-              <h1 className="font-semibold text-slate-900 truncate">{ROUTE_TITLES[route]}</h1>
+              <span className="text-slate-400 dark:text-slate-500 hidden sm:inline">igrovoikompas.ru / twitch /</span>
+              <h1 className="font-semibold text-slate-900 dark:text-slate-100 truncate">{ROUTE_TITLES[route]}</h1>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void loadAllData()}
-            disabled={refreshing || loadingData}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${refreshing || loadingData ? 'animate-spin' : ''}`} />
-            <span>Обновить</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setDarkMode(!darkMode)}
+              title={darkMode ? 'Включить светлую тему' : 'Включить тёмную тему'}
+              className="p-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+            >
+              {darkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-slate-700" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void loadAllData()}
+              disabled={refreshing || loadingData}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing || loadingData ? 'animate-spin' : ''}`} />
+              <span>Обновить</span>
+            </button>
+          </div>
         </header>
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1280px] w-full mx-auto space-y-4">

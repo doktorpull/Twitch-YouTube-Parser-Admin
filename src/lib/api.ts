@@ -59,22 +59,29 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     );
   }
 
+  const text = await res.text();
+  let data: any;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    if (!res.ok) {
+      throw new Error(`Ошибка сервера (${res.status}): ${text.slice(0, 150) || res.statusText}`);
+    }
+    throw new Error(`Сервер вернул недействительный JSON (${text.slice(0, 80)}...). Проверьте доступность API.`);
+  }
+
   if (!res.ok) {
     let errorMessage = `Ошибка сервера (${res.status})`;
-    try {
-      const payload = (await res.json()) as { error?: string; code?: string } & Partial<InsufficientDiskSpaceDetails>;
-      if (payload?.code === 'INSUFFICIENT_DISK_SPACE') {
-        throw new InsufficientDiskSpaceError(payload as InsufficientDiskSpaceDetails);
-      }
-      if (payload?.error) errorMessage = payload.error;
-    } catch (err) {
-      if (err instanceof InsufficientDiskSpaceError) throw err;
-      // Ignore non-JSON body
+    if (data?.code === 'INSUFFICIENT_DISK_SPACE') {
+      throw new InsufficientDiskSpaceError(data as InsufficientDiskSpaceDetails);
+    }
+    if (data?.error) {
+      errorMessage = data.error;
     }
     throw new Error(errorMessage);
   }
 
-  return res.json() as Promise<T>;
+  return data as T;
 }
 
 export const api = {
