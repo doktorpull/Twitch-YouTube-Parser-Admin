@@ -86,6 +86,21 @@ export function SettingsView({ settings, authStatus, onSave, onClearTemporary }:
         <label className="flex items-start gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
           <input
             type="checkbox"
+            checked={Boolean(form.split_long_videos_enabled)}
+            onChange={(e) => setForm({ ...form, split_long_videos_enabled: e.target.checked })}
+            className="mt-0.5 rounded border-slate-300 text-violet-700 focus:ring-violet-600"
+          />
+          <div>
+            <div className="text-sm font-medium text-slate-900">Разделять ролики более 12 часов</div>
+            <div className="text-xs text-slate-600 mt-0.5">
+              При включении этой настройки ролики длительностью более 12 часов при добавлении в очередь будут автоматически разделены на части (1-я часть: 10 часов, 2-я часть: оставшееся время), и обе части будут последовательно выгружены на YouTube.
+            </div>
+          </div>
+        </label>
+
+        <label className="flex items-start gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+          <input
+            type="checkbox"
             checked={Boolean(form.auto_delete_after_upload)}
             onChange={(e) => setForm({ ...form, auto_delete_after_upload: e.target.checked })}
             className="mt-0.5 rounded border-slate-300 text-violet-700 focus:ring-violet-600"

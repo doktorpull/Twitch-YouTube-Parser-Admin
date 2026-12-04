@@ -1,0 +1,22 @@
+services:
+  app:
+    build: .
+    container_name: twitch-youtube-parser
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      STORAGE_DIR: /app/storage/videos
+    volumes:
+      - ./data:/app/data
+      - ./storage:/app/storage
+      - ./.server-secrets:/app/.server-secrets:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/twitch/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

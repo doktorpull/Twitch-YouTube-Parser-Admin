@@ -160,6 +160,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   youtube_channel_name: 'Игровой Компас — VOD Архив',
   youtube_oauth_connected: false,
   youtube_daily_quota_limit: 10000,
+  split_long_videos_enabled: false,
 };
 
 function nowIso(offsetMs = 0): string {
@@ -226,6 +227,8 @@ export function updateSettings(partial: Partial<AppSettings>): AppSettings {
     poll_interval_default: Math.max(5, Math.min(1440, Number(partial.poll_interval_default ?? current.poll_interval_default) || 15)),
     max_uploads_per_day: Math.max(1, Math.min(50, Number(partial.max_uploads_per_day ?? current.max_uploads_per_day) || 6)),
     youtube_daily_quota_limit: Math.max(1600, Number(partial.youtube_daily_quota_limit ?? current.youtube_daily_quota_limit) || 10000),
+    split_long_videos_enabled:
+      partial.split_long_videos_enabled !== undefined ? Boolean(partial.split_long_videos_enabled) : current.split_long_videos_enabled,
   };
 
   const stmt = db.prepare(

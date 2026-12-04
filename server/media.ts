@@ -693,7 +693,7 @@ export function startRealDownloadJob(
   const quality = video.download_quality || settings.download_quality || 'best';
   const formatSelector = buildYtDlpFormatSelector(quality);
   const nowStr = new Date().toISOString();
-  const directFtpMode = settings.storage_backend === 'ftp' && settings.ftp_direct_stream;
+  const requestedDirectFtp = settings.storage_backend === 'ftp' && settings.ftp_direct_stream;
 
   db.prepare(`UPDATE videos SET status = 'downloading', error_message = NULL, updated_at = ? WHERE id = ?`).run(
     nowStr,
@@ -702,8 +702,8 @@ export function startRealDownloadJob(
   addLog(
     'info',
     'worker-download',
-    directFtpMode
-      ? `Запущено прямое скачивание ${video.twitch_video_id} напрямую на FTP ${settings.ftp_host || '(не указан)'} без сохранения на диск VPS (качество: ${quality})...`
+    requestedDirectFtp
+      ? `Запущено скачивание ${video.twitch_video_id} на FTP (качество: ${quality})...`
       : `Запущено скачивание ${video.twitch_video_id} через yt-dlp (качество: ${quality})...`
   );
 
@@ -719,6 +719,19 @@ export function startRealDownloadJob(
       );
       addLog('error', 'worker-download', `${video.twitch_video_id}: ${msg}`);
       return;
+    }
+
+    let directFtpMode = requestedDirectFtp;
+    if (directFtpMode) {
+      const caps = await getMediaCapabilities();
+      if (!caps.ffmpegInstalled) {
+        addLog(
+          'warning',
+          'worker-download',
+          'ffmpeg не найден в системе для прямого потокового сжатия — автоматически используется буферный режим FTP (скачивание на диск с последующей выгрузкой на FTP и очисткой).'
+        );
+        directFtpMode = false;
+      }
     }
 
     if (directFtpMode) {
@@ -737,13 +750,6 @@ export function startRealDownloadJob(
 
       try {
         validateTwitchUrl(video.source_url);
-        const caps = await getMediaCapabilities();
-        if (!caps.ffmpegInstalled) {
-          throw new Error(
-            'Для прямой потоковой записи на FTP без использования диска VPS необходим установленный ffmpeg на сервере.'
-          );
-        }
-
         const streamInfo = await resolveYtDlpStreamInfo(ytdlp, video.source_url, formatSelector);
         const formattedHeaders = formatFfmpegHeaders(streamInfo.headers);
         const ffmpegArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
@@ -1016,6 +1022,118 @@ export function startRealDownloadJob(
       const expiresAt = new Date(finishedAt.getTime() + latestSettings.retention_days * 86_400_000).toISOString();
       const nextStatus = aiEnabled ? 'downloaded' : 'ready_to_upload';
       const nextDuration = video.duration_seconds > 0 ? video.duration_seconds : probe.durationSeconds || 0;
+
+      if (latestSettings.split_long_videos_enabled && nextDuration > 43200) {
+        addLog(
+          'info',
+          'worker-download',
+          `Ролик ${video.twitch_video_id} длится ${Math.round(nextDuration / 3600)} ч. (> 12 ч) — выполняется разделение на 2 части (10ч + остаток)...`
+        );
+        const p1Name = `${video.twitch_video_id}_p1.mp4`;
+        const p2Name = `${video.twitch_video_id}_p2.mp4`;
+        const p1FullPath = resolveSafeStoragePath(STORAGE_DIR, p1Name);
+        const p2FullPath = resolveSafeStoragePath(STORAGE_DIR, p2Name);
+
+        try {
+          await execFileAsync('ffmpeg', [
+            '-y', '-i', finalFullPath, '-ss', '00:00:00', '-t', '36000', '-c', 'copy', p1FullPath
+          ], { timeout: 600000 });
+
+          await execFileAsync('ffmpeg', [
+            '-y', '-i', finalFullPath, '-ss', '36000', '-c', 'copy', p2FullPath
+          ], { timeout: 600000 });
+
+          try {
+            fs.unlinkSync(finalFullPath);
+          } catch {}
+
+          const statP1 = fs.statSync(p1FullPath);
+          const statP2 = fs.statSync(p2FullPath);
+          const probeP1 = await probeLocalMediaFile(p1FullPath);
+          const probeP2 = await probeLocalMediaFile(p2FullPath);
+
+          const titleP1 = `${video.title} (Часть 1/2)`;
+          const titleP2 = `${video.title} (Часть 2/2)`;
+          const durP1 = 36000;
+          const durP2 = Math.max(0, nextDuration - 36000);
+
+          let storedPathP1 = p1Name;
+          let storedPathP2 = p2Name;
+          let storageDriver: 'local' | 's3' | 'ftp' = 'local';
+
+          if (latestSettings.storage_backend === 's3') {
+            storedPathP1 = `videos/${p1Name}`;
+            storedPathP2 = `videos/${p2Name}`;
+            storageDriver = 's3';
+            await uploadFileToS3({ bucket: latestSettings.s3_bucket, endpoint: latestSettings.s3_endpoint, region: latestSettings.s3_region, forcePathStyle: latestSettings.s3_force_path_style }, p1FullPath, storedPathP1, 'video/mp4');
+            await uploadFileToS3({ bucket: latestSettings.s3_bucket, endpoint: latestSettings.s3_endpoint, region: latestSettings.s3_region, forcePathStyle: latestSettings.s3_force_path_style }, p2FullPath, storedPathP2, 'video/mp4');
+            try { fs.unlinkSync(p1FullPath); fs.unlinkSync(p2FullPath); } catch {}
+          } else if (latestSettings.storage_backend === 'ftp') {
+            storageDriver = 'ftp';
+            const ftpCfg = { host: latestSettings.ftp_host, port: latestSettings.ftp_port, user: latestSettings.ftp_user, password: latestSettings.ftp_password, secure: latestSettings.ftp_secure, remote_dir: latestSettings.ftp_remote_dir };
+            await uploadFileToFtp(ftpCfg, p1FullPath, p1Name);
+            await uploadFileToFtp(ftpCfg, p2FullPath, p2Name);
+            try { fs.unlinkSync(p1FullPath); fs.unlinkSync(p2FullPath); } catch {}
+          }
+
+          db.prepare(
+            `UPDATE videos
+             SET status = ?, title = ?, local_path = ?, storage_driver = ?, file_size_bytes = ?, video_resolution = ?, duration_seconds = ?,
+                 local_file_status = 'present', downloaded_at = ?, retention_expires_at = ?,
+                 error_message = NULL, updated_at = ?
+             WHERE id = ?`
+          ).run(
+            nextStatus,
+            titleP1,
+            storedPathP1,
+            storageDriver,
+            statP1.size,
+            probeP1.summaryLabel || probe.summaryLabel,
+            durP1,
+            finishedAt.toISOString(),
+            expiresAt,
+            finishedAt.toISOString(),
+            video.id
+          );
+
+          db.prepare(
+            `INSERT INTO videos (channel_id, source_url, twitch_video_id, title, duration_seconds, estimated_size_bytes, status, download_quality, auto_upload, auto_delete, youtube_privacy, local_path, storage_driver, file_size_bytes, video_resolution, local_file_status, downloaded_at, retention_expires_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'present', ?, ?, ?, ?)`
+          ).run(
+            (video.channel_id ?? null) as any,
+            video.source_url,
+            `${video.twitch_video_id}_p2`,
+            titleP2,
+            durP2,
+            statP2.size,
+            nextStatus,
+            video.download_quality,
+            (video.auto_upload ?? null) as any,
+            (video.auto_delete ?? null) as any,
+            video.youtube_privacy,
+            storedPathP2,
+            storageDriver,
+            statP2.size,
+            probeP2.summaryLabel || probe.summaryLabel,
+            finishedAt.toISOString(),
+            expiresAt,
+            finishedAt.toISOString(),
+            finishedAt.toISOString()
+          );
+
+          db.prepare('INSERT OR IGNORE INTO download_archive (twitch_video_id, source_url, recorded_at) VALUES (?, ?, ?)').run(video.twitch_video_id, video.source_url, finishedAt.toISOString());
+
+          addLog('info', 'worker-download', `Ролик ${video.twitch_video_id} успешно разделен и сохранен на ${storageDriver} (Часть 1: ${(statP1.size/(1024*1024)).toFixed(1)} МБ, Часть 2: ${(statP2.size/(1024*1024)).toFixed(1)} МБ).`);
+
+          if (nextStatus === 'ready_to_upload' && onReadyToUpload) {
+            onReadyToUpload(video.id);
+          }
+          return;
+        } catch (splitErr) {
+          addLog('error', 'worker-download', `Ошибка разделения ролика ${video.twitch_video_id}: ${splitErr instanceof Error ? splitErr.message : 'unknown'}`);
+        }
+      }
+
       let storedPath = relativeName;
       let storageDriver: 'local' | 's3' | 'ftp' = 'local';
 

@@ -1,0 +1,10 @@
+node_modules
+dist
+data
+storage
+.server-secrets
+.env
+.env.local
+.git
+.aistudio
+*.log

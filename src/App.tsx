@@ -86,6 +86,7 @@ const DEFAULT_SETTINGS_STATE: AppSettings = {
   youtube_channel_name: 'Игровой Компас — VOD Архив',
   youtube_oauth_connected: false,
   youtube_daily_quota_limit: 10000,
+  split_long_videos_enabled: false,
 };
 
 export default function App() {

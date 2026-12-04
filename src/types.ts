@@ -110,6 +110,7 @@ export interface AppSettings {
   youtube_channel_name: string;
   youtube_oauth_connected: boolean;
   youtube_daily_quota_limit: number;
+  split_long_videos_enabled: boolean;
 }
 
 export interface InsufficientDiskSpaceDetails {
