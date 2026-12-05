@@ -379,7 +379,7 @@ export function VideosView({
   return (
     <div className="space-y-4">
       {capabilities && !capabilities.ytDlpInstalled && (
-        <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 leading-relaxed">
+        <div className="p-3.5 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-900 rounded-lg text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
           На этом сервере не обнаружен бинарник <code className="font-mono font-semibold">yt-dlp</code>
           {!capabilities.ffmpegInstalled && (
             <>
@@ -391,7 +391,7 @@ export function VideosView({
         </div>
       )}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
           {FILTER_TABS.map((tab) => (
             <button
               key={tab.key}
@@ -399,8 +399,8 @@ export function VideosView({
               onClick={() => onStatusFilterChange(tab.key)}
               className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 statusFilter === tab.key
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
               {tab.label}
@@ -416,7 +416,7 @@ export function VideosView({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Поиск по названию или ID..."
-              className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 w-56 focus:outline-none focus:ring-2 focus:ring-violet-600"
+              className="pl-8 pr-3 py-1.5 text-xs bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 w-56 focus:outline-none focus:ring-2 focus:ring-violet-600 placeholder:text-slate-400"
             />
           </div>
 
@@ -430,7 +430,7 @@ export function VideosView({
                   ? 'Очередь автоматически продолжит работу после завершения текущего видео и освобождения места'
                   : 'Поочерёдно скачать, загрузить на YouTube и удалить файлы'
               }
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-violet-900 bg-violet-50 border border-violet-300 hover:bg-violet-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-violet-900 dark:text-violet-200 bg-violet-50 dark:bg-violet-950/60 border border-violet-300 dark:border-violet-900 hover:bg-violet-100 dark:hover:bg-violet-900 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
             >
               <Play className="w-3.5 h-3.5" />
               <span>
@@ -450,17 +450,17 @@ export function VideosView({
         </div>
       </div>
 
-      <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
         {loading ? (
           <div className="p-6 space-y-3">
             {[1, 2, 3, 4].map((i) => (
-              <div key={i} className="h-11 bg-slate-100 rounded animate-pulse" />
+              <div key={i} className="h-11 bg-slate-100 dark:bg-slate-800 rounded animate-pulse" />
             ))}
           </div>
         ) : filteredVideos.length === 0 ? (
           <div className="p-10 text-center">
-            <Film className="w-7 h-7 text-slate-300 mx-auto mb-2" />
-            <p className="text-sm text-slate-600 mb-3">По выбранному фильтру видео не найдено.</p>
+            <Film className="w-7 h-7 text-slate-300 dark:text-slate-600 mx-auto mb-2" />
+            <p className="text-sm text-slate-600 dark:text-slate-400 mb-3">По выбранному фильтру видео не найдено.</p>
             <button
               type="button"
               onClick={openAddModal}
@@ -473,7 +473,7 @@ export function VideosView({
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500">
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-xs font-medium text-slate-500 dark:text-slate-400">
                   <th className="py-2.5 px-4">Видео и источник</th>
                   <th className="py-2.5 px-4 whitespace-nowrap">Длительность</th>
                   <th className="py-2.5 px-4 whitespace-nowrap">Статус</th>
@@ -482,7 +482,7 @@ export function VideosView({
                   <th className="py-2.5 px-4 text-right whitespace-nowrap">Управление</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 text-sm">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
                 {filteredVideos.map((v) => {
                   const statusMeta = VIDEO_STATUS_META[v.status];
                   const daysLeft = getDaysUntil(v.retention_expires_at);
@@ -496,10 +496,10 @@ export function VideosView({
                         setConfirmDeleteFile(false);
                         setPreviewExpanded(false);
                       }}
-                      className="hover:bg-slate-50 cursor-pointer"
+                      className="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer"
                     >
                       <td className="py-3 px-4 max-w-md">
-                        <div className="font-medium text-slate-900 truncate">{v.title}</div>
+                        <div className="font-medium text-slate-900 dark:text-slate-100 truncate">{v.title}</div>
                         <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5 font-mono">
                           <span>{v.twitch_video_id}</span>
                           <span aria-hidden="true">·</span>
@@ -683,13 +683,13 @@ export function VideosView({
 
       {selectedVideo && (
         <div className="fixed inset-0 z-50 bg-slate-950/40 flex justify-end">
-          <div className="w-full max-w-xl bg-white h-full overflow-y-auto border-l border-slate-200 p-6 flex flex-col gap-6">
-            <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
+          <div className="w-full max-w-xl bg-white dark:bg-slate-900 h-full overflow-y-auto border-l border-slate-200 dark:border-slate-800 p-6 flex flex-col gap-6 text-slate-900 dark:text-slate-100">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-4">
               <div>
-                <div className="text-xs font-mono text-slate-500 mb-1">
+                <div className="text-xs font-mono text-slate-500 dark:text-slate-400 mb-1">
                   {selectedVideo.twitch_video_id} · {selectedVideo.channel_name || 'Разовая ссылка'}
                 </div>
-                <h3 className="text-lg font-semibold text-slate-900 leading-snug">{selectedVideo.title}</h3>
+                <h3 className="text-lg font-semibold text-slate-900 dark:text-slate-100 leading-snug">{selectedVideo.title}</h3>
               </div>
               <button
                 type="button"
@@ -697,7 +697,7 @@ export function VideosView({
                   setSelectedId(null);
                   setPreviewExpanded(false);
                 }}
-                className="p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1070,13 +1070,13 @@ export function VideosView({
 
       {addModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/40 flex items-center justify-center p-4">
-          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-white border border-slate-200 rounded-xl p-6">
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-slate-900 dark:text-slate-100">
             <div className="flex items-center justify-between mb-4">
-              <h3 className="text-base font-semibold text-slate-900">Добавить разовую ссылку Twitch</h3>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Добавить разовую ссылку Twitch</h3>
               <button
                 type="button"
                 onClick={() => setAddModalOpen(false)}
-                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1084,7 +1084,7 @@ export function VideosView({
 
             <form onSubmit={handleAddVideo} className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Ссылка на VOD или клип</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Ссылка на VOD или клип</label>
                 <div className="flex gap-2">
                   <input
                     type="url"
@@ -1092,13 +1092,13 @@ export function VideosView({
                     value={sourceUrl}
                     onChange={(e) => setSourceUrl(e.target.value)}
                     placeholder="https://www.twitch.tv/videos/2322554810"
-                    className="flex-1 min-w-0 px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-violet-600"
+                    className="flex-1 min-w-0 px-3 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-600 placeholder:text-slate-400"
                   />
                   <button
                     type="button"
                     disabled={estimating || !sourceUrl.trim()}
                     onClick={() => void runEstimate(sourceUrl)}
-                    className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                    className="px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 rounded-lg cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
                     {estimating ? 'Расчёт...' : 'Проверить'}
                   </button>
@@ -1106,23 +1106,23 @@ export function VideosView({
               </div>
 
               {/* Disk capacity & estimated size panel */}
-              <div className="border border-slate-200 rounded-lg p-3.5 bg-slate-50 space-y-2.5">
+              <div className="border border-slate-200 dark:border-slate-700 rounded-lg p-3.5 bg-slate-50 dark:bg-slate-800/60 space-y-2.5">
                 {settings.storage_backend === 'ftp' && settings.ftp_direct_stream ? (
                   <div className="flex items-start justify-between gap-2 text-xs">
-                    <span className="font-medium text-sky-900">
+                    <span className="font-medium text-sky-900 dark:text-sky-300">
                       Прямая запись на FTP ({settings.ftp_host || 'сервер не указан'})
                     </span>
-                    <span className="text-[11px] font-medium text-sky-700 shrink-0">
+                    <span className="text-[11px] font-medium text-sky-700 dark:text-sky-400 shrink-0">
                       Диск VPS не используется
                     </span>
                   </div>
                 ) : (
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-medium text-slate-700 flex items-center gap-1.5">
-                      <HardDrive className="w-3.5 h-3.5 text-slate-500" />
+                    <span className="font-medium text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                      <HardDrive className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
                       <span>Место на диске сервера</span>
                     </span>
-                    <span className="font-mono text-slate-900 tabular-nums">
+                    <span className="font-mono text-slate-900 dark:text-slate-100 tabular-nums">
                       {diskInfo
                         ? `Свободно ${formatBytes(diskInfo.free_bytes)}${diskInfo.total_bytes > 0 ? ` из ${formatBytes(diskInfo.total_bytes)}` : ''}`
                         : 'Проверка...'}
@@ -1131,29 +1131,29 @@ export function VideosView({
                 )}
 
                 {estimating && (
-                  <div className="text-xs text-slate-500">
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
                     Запрос доступных разрешений и расчёт размера файла с Twitch...
                   </div>
                 )}
 
                 {estimateError && (
-                  <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded px-2.5 py-2">
+                  <div className="text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded px-2.5 py-2">
                     {estimateError}
                   </div>
                 )}
 
                 {estimate?.warning && (
-                  <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                  <div className="text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 rounded px-2.5 py-1.5">
                     {estimate.warning}
                   </div>
                 )}
 
                 {estimate && (
-                  <div className="text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200">
-                    <span className="truncate max-w-[300px] font-medium text-slate-800">
+                  <div className="text-xs text-slate-600 dark:text-slate-400 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200 dark:border-slate-700">
+                    <span className="truncate max-w-[300px] font-medium text-slate-800 dark:text-slate-200">
                       {estimate.title || estimate.twitch_video_id}
                     </span>
-                    <span className="font-mono text-slate-500">
+                    <span className="font-mono text-slate-500 dark:text-slate-400">
                       {estimate.duration_seconds ? formatDuration(estimate.duration_seconds) : 'Длительность неизвестна'}
                     </span>
                   </div>
@@ -1161,7 +1161,7 @@ export function VideosView({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                   Разрешение скачивания с Twitch
                 </label>
                 <div className="space-y-1.5">
@@ -1183,9 +1183,9 @@ export function VideosView({
                         className={`flex items-center justify-between gap-3 px-3 py-2 rounded-lg border text-xs cursor-pointer transition-colors ${
                           selected
                             ? doesNotFit
-                              ? 'border-red-400 bg-red-50/70'
-                              : 'border-violet-600 bg-violet-50/60'
-                            : 'border-slate-200 bg-white hover:bg-slate-50'
+                              ? 'border-red-400 bg-red-50/70 dark:bg-red-950/50 dark:border-red-900'
+                              : 'border-violet-600 bg-violet-50/60 dark:bg-violet-950/60 dark:border-violet-800'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-750'
                         }`}
                       >
                         <span className="flex items-center gap-2 min-w-0">
@@ -1195,29 +1195,29 @@ export function VideosView({
                             value={opt.quality}
                             checked={selected}
                             onChange={() => setNewQuality(opt.quality)}
-                            className="text-violet-700 focus:ring-violet-600"
+                            className="text-violet-700 dark:text-violet-500 focus:ring-violet-600"
                           />
-                          <span className="font-medium text-slate-900">{opt.label}</span>
+                          <span className="font-medium text-slate-900 dark:text-slate-100">{opt.label}</span>
                           {opt.resolution_label && (
-                            <span className="font-mono text-[11px] text-slate-500">({opt.resolution_label})</span>
+                            <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">({opt.resolution_label})</span>
                           )}
                         </span>
                         <span className="flex items-center gap-2 shrink-0 font-mono tabular-nums">
                           {opt.estimated_bytes !== null ? (
                             <>
-                              <span className="text-slate-800">
+                              <span className="text-slate-800 dark:text-slate-200">
                                 {opt.is_exact ? '' : '~'}
                                 {formatBytes(opt.estimated_bytes)}
                               </span>
                               {!isDirectFtp && opt.fits_on_disk === true && (
-                                <span className="text-[11px] text-emerald-700 font-sans font-medium">Влезет</span>
+                                <span className="text-[11px] text-emerald-700 dark:text-emerald-400 font-sans font-medium">Влезет</span>
                               )}
                               {!isDirectFtp && opt.fits_on_disk === false && (
-                                <span className="text-[11px] text-red-700 font-sans font-medium">Не хватит места</span>
+                                <span className="text-[11px] text-red-700 dark:text-red-400 font-sans font-medium">Не хватит места</span>
                               )}
                             </>
                           ) : (
-                            <span className="text-slate-400 font-sans">—</span>
+                            <span className="text-slate-400 dark:text-slate-500 font-sans">—</span>
                           )}
                         </span>
                       </label>
@@ -1230,7 +1230,7 @@ export function VideosView({
                   const chosen = estimate?.estimates.find((item) => item.quality === newQuality);
                   if (isDirectFtp) {
                     return (
-                      <div className="mt-2.5 p-2.5 text-xs text-sky-900 bg-sky-50 border border-sky-200 rounded-lg leading-relaxed">
+                      <div className="mt-2.5 p-2.5 text-xs text-sky-900 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-900 rounded-lg leading-relaxed">
                         Включена потоковая запись напрямую на FTP ({settings.ftp_host || 'не указан'}). Видео не будет сохраняться на диск VPS, а публикация на YouTube пойдёт напрямую с FTP.
                       </div>
                     );
@@ -1238,7 +1238,7 @@ export function VideosView({
                   if (!chosen || chosen.estimated_bytes === null || !diskInfo) return null;
                   if (chosen.fits_on_disk === false) {
                     return (
-                      <div className="mt-2.5 p-2.5 text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg leading-relaxed">
+                      <div className="mt-2.5 p-2.5 text-xs text-amber-900 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 rounded-lg leading-relaxed">
                         Файл (~{formatBytes(chosen.estimated_bytes)}) сейчас может не поместиться на диск (свободно {formatBytes(diskInfo.free_bytes)}).
                         Вы можете добавить ссылку в очередь уже сейчас — свободное место будет повторно проверено при нажатии «Скачать» (или после освобождения места предыдущими задачами).
                       </div>
@@ -1246,7 +1246,7 @@ export function VideosView({
                   }
                   const remain = Math.max(0, diskInfo.free_bytes - chosen.estimated_bytes);
                   return (
-                    <div className="mt-2.5 p-2.5 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg">
+                    <div className="mt-2.5 p-2.5 text-xs text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900 rounded-lg">
                       Места достаточно: после скачивания (~{formatBytes(chosen.estimated_bytes)}) останется около {formatBytes(remain)}.
                     </div>
                   );
@@ -1254,22 +1254,22 @@ export function VideosView({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Название (опция)</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Название (опция)</label>
                 <input
                   type="text"
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
                   placeholder="Подставится автоматически из метаданных"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-violet-600"
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-600 placeholder:text-slate-400"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Доступ на YouTube</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Доступ на YouTube</label>
                 <select
                   value={newPrivacy}
                   onChange={(e) => setNewPrivacy(e.target.value as YouTubePrivacy)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-violet-600"
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-600"
                 >
                   <option value="unlisted">По ссылке (Unlisted)</option>
                   <option value="private">Приватное (Private)</option>
@@ -1277,47 +1277,47 @@ export function VideosView({
                 </select>
               </div>
 
-              <div className="border border-slate-200 rounded-lg p-3.5 bg-slate-50 space-y-2.5">
-                <div className="text-xs font-semibold text-slate-800">Автоматизация после скачивания</div>
-                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
+              <div className="border border-slate-200 dark:border-slate-700 rounded-lg p-3.5 bg-slate-50 dark:bg-slate-800/60 space-y-2.5">
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">Автоматизация после скачивания</div>
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={newAutoUpload}
                     onChange={(e) => setNewAutoUpload(e.target.checked)}
-                    className="mt-0.5 rounded border-slate-300 text-violet-700 focus:ring-violet-600"
+                    className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-violet-700 dark:text-violet-500 focus:ring-violet-600"
                   />
                   <span>
-                    <span className="font-medium text-slate-900">Автоматическая загрузка на YouTube</span>
-                    <span className="block text-slate-500 mt-0.5">
+                    <span className="font-medium text-slate-900 dark:text-slate-100">Автоматическая загрузка на YouTube</span>
+                    <span className="block text-slate-500 dark:text-slate-400 mt-0.5">
                       После завершения yt-dlp ролик сразу отправится на YouTube (при исчерпании квоты загрузка поставится на паузу).
                     </span>
                   </span>
                 </label>
 
-                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={newAutoDelete}
                     onChange={(e) => setNewAutoDelete(e.target.checked)}
-                    className="mt-0.5 rounded border-slate-300 text-violet-700 focus:ring-violet-600"
+                    className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-violet-700 dark:text-violet-500 focus:ring-violet-600"
                   />
                   <span>
-                    <span className="font-medium text-slate-900">Автоматическое удаление скачанного файла</span>
-                    <span className="block text-slate-500 mt-0.5">
+                    <span className="font-medium text-slate-900 dark:text-slate-100">Автоматическое удаление скачанного файла</span>
+                    <span className="block text-slate-500 dark:text-slate-400 mt-0.5">
                       Сразу после успешной публикации на YouTube локальный файл (или объект S3) удалится для освобождения места.
                     </span>
                   </span>
                 </label>
 
                 {newAutoUpload && newAutoDelete && (
-                  <div className="text-[11px] text-violet-900 bg-violet-50 border border-violet-200 rounded px-2.5 py-2 leading-relaxed">
+                  <div className="text-[11px] text-violet-900 dark:text-violet-200 bg-violet-50 dark:bg-violet-950/60 border border-violet-200 dark:border-violet-900 rounded px-2.5 py-2 leading-relaxed">
                     Поочерёдный режим активен: при запуске авто-очереди следующее видео начнёт скачиваться только после загрузки текущего на YouTube и освобождения места.
                   </div>
                 )}
               </div>
 
               {addError && (
-                <div className="p-2.5 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg">
+                <div className="p-2.5 text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg">
                   {addError}
                 </div>
               )}
@@ -1326,7 +1326,7 @@ export function VideosView({
                 <button
                   type="button"
                   onClick={() => setAddModalOpen(false)}
-                  className="px-4 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                  className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                 >
                   Отмена
                 </button>
