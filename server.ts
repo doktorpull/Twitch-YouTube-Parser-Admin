@@ -1333,13 +1333,15 @@ apiRouter.put('/settings', (req, res) => {
       youtube_oauth_connected: body.youtube_oauth_connected !== undefined ? Boolean(body.youtube_oauth_connected) : undefined,
       youtube_daily_quota_limit:
         body.youtube_daily_quota_limit !== undefined ? Number(body.youtube_daily_quota_limit) : undefined,
+      split_long_videos_enabled:
+        body.split_long_videos_enabled !== undefined ? Boolean(body.split_long_videos_enabled) : undefined,
     });
     const s3Creds = getS3CredentialsStatus();
     const ftpCreds = getFtpCredentialsStatus();
     addLog(
       'info',
       'settings',
-      `Настройки системы обновлены (хранилище: ${updated.storage_backend}, качество: ${updated.download_quality}, авто-YouTube: ${updated.auto_upload_enabled ? 'вкл' : 'выкл'}, авто-удаление: ${updated.auto_delete_after_upload ? 'вкл' : 'выкл'}, AI: ${updated.ai_clipping_enabled ? 'вкл' : 'выкл'}, TTL: ${updated.retention_days} дн.).`
+      `Настройки системы обновлены (хранилище: ${updated.storage_backend}, качество: ${updated.download_quality}, авто-YouTube: ${updated.auto_upload_enabled ? 'вкл' : 'выкл'}, разделение >12ч: ${updated.split_long_videos_enabled ? 'вкл' : 'выкл'}, авто-удаление: ${updated.auto_delete_after_upload ? 'вкл' : 'выкл'}, AI: ${updated.ai_clipping_enabled ? 'вкл' : 'выкл'}, TTL: ${updated.retention_days} дн.).`
     );
     res.json({
       ...updated,
