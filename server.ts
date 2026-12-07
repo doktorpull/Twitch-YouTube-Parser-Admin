@@ -1427,6 +1427,21 @@ async function startServer() {
       server: { middlewareMode: true },
       appType: 'custom',
     });
+
+    const serveDevHtml = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+      try {
+        const templatePath = path.resolve(process.cwd(), 'index.html');
+        let template = fs.readFileSync(templatePath, 'utf-8');
+        const targetUrl = req.originalUrl === '/' || req.originalUrl === '/twitch' ? '/twitch/' : req.originalUrl;
+        template = await vite.transformIndexHtml(targetUrl, template);
+        res.status(200).set({ 'Content-Type': 'text/html' }).end(template);
+      } catch (e) {
+        vite.ssrFixStacktrace(e as Error);
+        next(e);
+      }
+    };
+
+    app.get(['/', '/twitch'], serveDevHtml);
     app.use(vite.middlewares);
 
     app.use(async (req, res, next) => {
@@ -1434,15 +1449,7 @@ async function startServer() {
         next();
         return;
       }
-      try {
-        const templatePath = path.resolve(process.cwd(), 'index.html');
-        let template = fs.readFileSync(templatePath, 'utf-8');
-        template = await vite.transformIndexHtml(req.originalUrl, template);
-        res.status(200).set({ 'Content-Type': 'text/html' }).end(template);
-      } catch (e) {
-        vite.ssrFixStacktrace(e as Error);
-        next(e);
-      }
+      await serveDevHtml(req, res, next);
     });
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');

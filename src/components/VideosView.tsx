@@ -1345,64 +1345,64 @@ export function VideosView({
 
       {diskWarning && (
         <div className="fixed inset-0 z-[60] bg-slate-950/50 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-xl">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4 shadow-xl text-slate-900 dark:text-slate-100">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
-                <div className="p-2 bg-red-50 border border-red-200 rounded-lg text-red-700 shrink-0">
+                <div className="p-2 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-900 rounded-lg text-red-700 dark:text-red-300 shrink-0">
                   <AlertTriangle className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-semibold text-slate-900">Недостаточно свободного места</h3>
+                  <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Недостаточно свободного места</h3>
                   {diskWarning.video_title && (
-                    <p className="text-xs text-slate-500 mt-0.5 line-clamp-1">{diskWarning.video_title}</p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-1">{diskWarning.video_title}</p>
                   )}
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setDiskWarning(null)}
-                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-2 text-xs">
+            <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg p-3.5 space-y-2 text-xs text-slate-800 dark:text-slate-200">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-600">Свободно на диске сервера:</span>
-                <span className="font-mono font-semibold text-red-700 tabular-nums">
+                <span className="text-slate-600 dark:text-slate-400">Свободно на диске сервера:</span>
+                <span className="font-mono font-semibold text-red-700 dark:text-red-400 tabular-nums">
                   {formatBytes(diskWarning.free_bytes)}
                 </span>
               </div>
               {diskWarning.required_bytes > 0 && (
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-slate-600">Оценка файла ({diskWarning.quality}):</span>
-                  <span className="font-mono text-slate-900 tabular-nums">
+                  <span className="text-slate-600 dark:text-slate-400">Оценка файла ({diskWarning.quality}):</span>
+                  <span className="font-mono text-slate-900 dark:text-slate-100 tabular-nums">
                     ~{formatBytes(diskWarning.required_bytes)}
                   </span>
                 </div>
               )}
-              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200">
-                <span className="text-slate-600">Требуется (с резервом 256 МБ):</span>
-                <span className="font-mono font-semibold text-slate-900 tabular-nums">
+              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200 dark:border-slate-700">
+                <span className="text-slate-600 dark:text-slate-400">Требуется (с резервом 256 МБ):</span>
+                <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                   {formatBytes(diskWarning.recommended_min_bytes)}
                 </span>
               </div>
             </div>
 
-            <p className="text-xs text-slate-600 leading-relaxed">
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
               На сервере не хватает места для скачивания в качестве <code className="font-mono">{diskWarning.quality}</code>.
               Освободите место (например, удалив уже загруженные файлы) или выберите более низкое разрешение и повторите запуск.
             </p>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Выбрать разрешение пониже и скачать
               </label>
               <select
                 value={diskWarningQuality}
                 onChange={(e) => setDiskWarningQuality(e.target.value as DownloadQuality)}
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-violet-600"
+                className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-violet-600"
               >
                 <option value="1080p">До 1080p (Full HD)</option>
                 <option value="720p">До 720p (HD)</option>
@@ -1415,7 +1415,7 @@ export function VideosView({
               <button
                 type="button"
                 onClick={() => setDiskWarning(null)}
-                className="px-4 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
               >
                 Закрыть
               </button>
