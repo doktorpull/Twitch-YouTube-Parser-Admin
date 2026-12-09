@@ -474,41 +474,87 @@ export async function uploadVideoToYouTubeReal(
   if (!uploadUrl) {
     throw new Error('YouTube API не вернул URL для resumable-загрузки.');
   }
+  const targetUploadUrl: string = uploadUrl;
 
   // Stream upload in 8 MiB chunks (multiple of 256 KiB required by Google Resumable Upload API)
   const chunkSize = 8 * 1024 * 1024;
 
+  async function uploadYouTubeChunkWithRetry(slice: Buffer, offset: number): Promise<string | null> {
+    const bytesRead = slice.length;
+    const end = offset + bytesRead - 1;
+    const payload = new Uint8Array(slice);
+
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const putRes = await fetch(targetUploadUrl, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'video/mp4',
+            'Content-Length': String(bytesRead),
+            'Content-Range': `bytes ${offset}-${end}/${totalSize}`,
+          },
+          body: payload,
+          signal: AbortSignal.timeout(180_000),
+        });
+
+        if (putRes.status === 308) {
+          return null;
+        }
+
+        if (putRes.status >= 500 && attempt < 3) {
+          await new Promise((r) => setTimeout(r, (attempt + 1) * 3_000));
+          continue;
+        }
+
+        if (!putRes.ok) {
+          const errText = await putRes.text();
+          throw new Error(`Ошибка передачи фрагмента на YouTube (${putRes.status}): ${errText.slice(0, 240)}`);
+        }
+
+        const uploaded = (await putRes.json()) as { id?: string };
+        if (!uploaded.id) {
+          throw new Error('YouTube API завершил загрузку, но не вернул ID видео.');
+        }
+        return uploaded.id;
+      } catch (err) {
+        const isAbortOrNet =
+          err instanceof Error &&
+          (err.name === 'TimeoutError' ||
+            err.name === 'AbortError' ||
+            err.message.toLowerCase().includes('fetch failed') ||
+            err.message.toLowerCase().includes('econnreset') ||
+            err.message.toLowerCase().includes('socket'));
+        if (isAbortOrNet && attempt < 3) {
+          await new Promise((r) => setTimeout(r, (attempt + 1) * 3_000));
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
   if (isFtp && video.local_path) {
     let uploadedVideoId: string | null = null;
-    await streamFtpFileInChunks(ftpCfg, video.local_path, chunkSize, async (slice, offset) => {
-      const bytesRead = slice.length;
-      const end = offset + bytesRead - 1;
-
-      const putRes = await fetch(uploadUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'video/mp4',
-          'Content-Length': String(bytesRead),
-          'Content-Range': `bytes ${offset}-${end}/${totalSize}`,
+    await streamFtpFileInChunks(
+      ftpCfg,
+      video.local_path,
+      chunkSize,
+      async (slice, offset) => {
+        const resultId = await uploadYouTubeChunkWithRetry(slice, offset);
+        if (resultId) {
+          uploadedVideoId = resultId;
+        }
+      },
+      {
+        onRetry: (attempt, offset, errorMessage) => {
+          addLog(
+            'warning',
+            'worker-upload',
+            `${video.twitch_video_id}: сбой FTP-потока (${errorMessage}) на смещении ${(offset / (1024 * 1024)).toFixed(1)} МБ — автоповтор #${attempt}...`
+          );
         },
-        body: new Uint8Array(slice),
-      });
-
-      if (putRes.status === 308) {
-        return;
       }
-
-      if (!putRes.ok) {
-        const errText = await putRes.text();
-        throw new Error(`Ошибка передачи фрагмента с FTP на YouTube (${putRes.status}): ${errText.slice(0, 240)}`);
-      }
-
-      const uploaded = (await putRes.json()) as { id?: string };
-      if (!uploaded.id) {
-        throw new Error('YouTube API завершил загрузку, но не вернул ID видео.');
-      }
-      uploadedVideoId = uploaded.id;
-    });
+    );
 
     if (uploadedVideoId) {
       return { youtubeVideoId: uploadedVideoId };
@@ -532,34 +578,11 @@ export async function uploadVideoToYouTubeReal(
         throw new Error('Источник файла для загрузки недоступен.');
       }
 
-      const bytesRead = slice.length;
-      const end = offset + bytesRead - 1;
-
-      const putRes = await fetch(uploadUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'video/mp4',
-          'Content-Length': String(bytesRead),
-          'Content-Range': `bytes ${offset}-${end}/${totalSize}`,
-        },
-        body: new Uint8Array(slice),
-      });
-
-      if (putRes.status === 308) {
-        offset += bytesRead;
-        continue;
+      const resultId = await uploadYouTubeChunkWithRetry(slice, offset);
+      if (resultId) {
+        return { youtubeVideoId: resultId };
       }
-
-      if (!putRes.ok) {
-        const errText = await putRes.text();
-        throw new Error(`Ошибка передачи фрагмента на YouTube (${putRes.status}): ${errText.slice(0, 240)}`);
-      }
-
-      const uploaded = (await putRes.json()) as { id?: string };
-      if (!uploaded.id) {
-        throw new Error('YouTube API завершил загрузку, но не вернул ID видео.');
-      }
-      return { youtubeVideoId: uploaded.id };
+      offset += slice.length;
     }
   } finally {
     if (fd !== null) {

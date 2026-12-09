@@ -82,9 +82,25 @@ export function resolveEffectiveFtpConfig(cfg?: FtpConfigInput): {
   return { host, port, user, password, secure, remoteDir };
 }
 
+function isTransientFtpError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    msg.includes('timeout') ||
+    msg.includes('econnreset') ||
+    msg.includes('epipe') ||
+    msg.includes('etimedout') ||
+    msg.includes('fin packet') ||
+    msg.includes('closed connection unexpectedly') ||
+    msg.includes('connection reset') ||
+    msg.includes('421') ||
+    msg.includes('425') ||
+    msg.includes('426')
+  );
+}
+
 export async function createConnectedFtpClient(
   cfg?: FtpConfigInput,
-  timeoutMs = 120_000
+  timeoutMs = 300_000
 ): Promise<{
   client: Client;
   remoteDir: string;
@@ -164,11 +180,21 @@ export async function uploadFileToFtp(
   remoteFileName: string
 ): Promise<void> {
   const safeName = sanitizeRemoteFileName(remoteFileName);
-  const { client } = await createConnectedFtpClient(cfg);
-  try {
-    await client.uploadFrom(localFilePath, safeName);
-  } finally {
-    client.close();
+  const maxRetries = 3;
+  for (let attempt = 0; ; attempt += 1) {
+    const { client } = await createConnectedFtpClient(cfg, 300_000);
+    try {
+      await client.uploadFrom(localFilePath, safeName);
+      return;
+    } catch (err) {
+      if (attempt < maxRetries && isTransientFtpError(err)) {
+        await new Promise((r) => setTimeout(r, (attempt + 1) * 3_000));
+        continue;
+      }
+      throw err;
+    } finally {
+      client.close();
+    }
   }
 }
 
@@ -179,7 +205,7 @@ export async function uploadStreamToFtp(
   options?: { onClientReady?: (client: Client) => void }
 ): Promise<{ sizeBytes: number | null }> {
   const safeName = sanitizeRemoteFileName(remoteFileName);
-  const { client } = await createConnectedFtpClient(cfg);
+  const { client } = await createConnectedFtpClient(cfg, 300_000);
   options?.onClientReady?.(client);
   try {
     await client.uploadFrom(sourceStream, safeName);
@@ -311,68 +337,107 @@ export async function streamFtpFileInChunks(
   cfg: FtpConfigInput,
   remoteFileName: string,
   chunkSize: number,
-  onChunk: (chunk: Buffer, offset: number) => Promise<void>
+  onChunk: (chunk: Buffer, offset: number) => Promise<void>,
+  options?: {
+    maxConsecutiveRetries?: number;
+    maxTotalRetries?: number;
+    onRetry?: (attempt: number, offset: number, errorMessage: string) => void;
+  }
 ): Promise<void> {
   const safeName = sanitizeRemoteFileName(remoteFileName);
-  const { client } = await createConnectedFtpClient(cfg);
-  let pendingBuffers: Buffer[] = [];
-  let pendingBytes = 0;
+  const maxConsecutiveRetries = options?.maxConsecutiveRetries ?? 5;
+  const maxTotalRetries = options?.maxTotalRetries ?? 20;
   let offset = 0;
+  let consecutiveRetries = 0;
+  let totalRetries = 0;
 
-  const writable = new Writable({
-    write(chunk, _encoding, callback) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      if (buf.length > 0) {
-        pendingBuffers.push(buf);
-        pendingBytes += buf.length;
-      }
+  while (true) {
+    const attemptStartOffset = offset;
+    let pendingBuffers: Buffer[] = [];
+    let pendingBytes = 0;
+    let chunkCallbackError: unknown = null;
 
-      if (pendingBytes < chunkSize) {
-        callback();
-        return;
-      }
+    const writable = new Writable({
+      write(chunk, _encoding, callback) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (buf.length > 0) {
+          pendingBuffers.push(buf);
+          pendingBytes += buf.length;
+        }
 
-      void (async () => {
-        try {
-          while (pendingBytes >= chunkSize) {
-            const combined = Buffer.concat(pendingBuffers, pendingBytes);
-            const slice = combined.subarray(0, chunkSize);
-            const rest = combined.subarray(chunkSize);
-            pendingBuffers = rest.length > 0 ? [rest] : [];
-            pendingBytes = rest.length;
+        if (pendingBytes < chunkSize) {
+          callback();
+          return;
+        }
 
-            await onChunk(slice, offset);
-            offset += slice.length;
+        void (async () => {
+          try {
+            while (pendingBytes >= chunkSize) {
+              const combined = Buffer.concat(pendingBuffers, pendingBytes);
+              const slice = combined.subarray(0, chunkSize);
+              const rest = combined.subarray(chunkSize);
+              pendingBuffers = rest.length > 0 ? [rest] : [];
+              pendingBytes = rest.length;
+
+              await onChunk(slice, offset);
+              offset += slice.length;
+            }
+            callback();
+          } catch (err) {
+            chunkCallbackError = err;
+            callback(err instanceof Error ? err : new Error(String(err)));
           }
+        })();
+      },
+      final(callback) {
+        if (pendingBytes <= 0) {
           callback();
-        } catch (err) {
-          callback(err instanceof Error ? err : new Error(String(err)));
+          return;
         }
-      })();
-    },
-    final(callback) {
-      if (pendingBytes <= 0) {
-        callback();
-        return;
-      }
-      void (async () => {
-        try {
-          const remainder = Buffer.concat(pendingBuffers, pendingBytes);
-          pendingBuffers = [];
-          pendingBytes = 0;
-          await onChunk(remainder, offset);
-          offset += remainder.length;
-          callback();
-        } catch (err) {
-          callback(err instanceof Error ? err : new Error(String(err)));
-        }
-      })();
-    },
-  });
+        void (async () => {
+          try {
+            const remainder = Buffer.concat(pendingBuffers, pendingBytes);
+            pendingBuffers = [];
+            pendingBytes = 0;
+            await onChunk(remainder, offset);
+            offset += remainder.length;
+            callback();
+          } catch (err) {
+            chunkCallbackError = err;
+            callback(err instanceof Error ? err : new Error(String(err)));
+          }
+        })();
+      },
+    });
 
-  try {
-    await client.downloadTo(writable, safeName, 0);
-  } finally {
-    client.close();
+    let client: Client | null = null;
+    try {
+      const connected = await createConnectedFtpClient(cfg, 300_000);
+      client = connected.client;
+      await client.downloadTo(writable, safeName, offset);
+      return;
+    } catch (err) {
+      if (chunkCallbackError) {
+        throw chunkCallbackError;
+      }
+      if (offset > attemptStartOffset) {
+        consecutiveRetries = 0;
+      }
+      if (
+        consecutiveRetries < maxConsecutiveRetries &&
+        totalRetries < maxTotalRetries &&
+        isTransientFtpError(err)
+      ) {
+        consecutiveRetries += 1;
+        totalRetries += 1;
+        const msg = err instanceof Error ? err.message : String(err);
+        options?.onRetry?.(consecutiveRetries, offset, msg);
+        await new Promise((r) => setTimeout(r, Math.min(30_000, consecutiveRetries * 3_000)));
+        continue;
+      }
+      throw err;
+    } finally {
+      client?.close();
+    }
   }
 }

@@ -775,7 +775,7 @@ export function startRealDownloadJob(
           stdio: ['ignore', 'pipe', 'pipe'],
         });
 
-        streamBridge = new PassThrough();
+        streamBridge = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
         let transferredBytes = 0;
         let stderrTail = '';
 
@@ -801,6 +801,48 @@ export function startRealDownloadJob(
         });
         child.stdout.pipe(streamBridge);
 
+        const ffmpegExitPromise = new Promise<number>((resolve, reject) => {
+          child.on('error', (err) => {
+            streamBridge?.destroy(err);
+            reject(err);
+          });
+          child.on('close', (code) => {
+            resolve(code ?? 1);
+          });
+        });
+
+        // Wait until ffmpeg emits its first video bytes (or exits) before opening the FTP data socket
+        await new Promise<void>((resolve) => {
+          if (!streamBridge || streamBridge.readableLength > 0 || child.exitCode !== null) {
+            resolve();
+            return;
+          }
+          let settled = false;
+          const finishWait = () => {
+            if (settled) return;
+            settled = true;
+            streamBridge?.off('readable', finishWait);
+            child.off('close', finishWait);
+            child.off('error', finishWait);
+            resolve();
+          };
+          streamBridge.on('readable', finishWait);
+          child.on('close', finishWait);
+          child.on('error', finishWait);
+        });
+
+        if (downloadEntry.cancelled) {
+          activeDownloadProcesses.delete(video.id);
+          return;
+        }
+
+        if (transferredBytes === 0 && child.exitCode !== null) {
+          const exitCode = await ffmpegExitPromise;
+          activeDownloadProcesses.delete(video.id);
+          const errText = (stderrTail.trim() || `ffmpeg завершился с кодом ${exitCode} без видеоданных`).slice(-600);
+          throw new Error(errText);
+        }
+
         const ftpUploadPromise = uploadStreamToFtp(ftpCfg, streamBridge, remoteFileName, {
           onClientReady: (client) => {
             ftpClientRef.current = client;
@@ -815,16 +857,6 @@ export function startRealDownloadJob(
             }
           }
           throw ftpErr;
-        });
-
-        const ffmpegExitPromise = new Promise<number>((resolve, reject) => {
-          child.on('error', (err) => {
-            streamBridge?.destroy(err);
-            reject(err);
-          });
-          child.on('close', (code) => {
-            resolve(code ?? 1);
-          });
         });
 
         const [ffmpegExitCode, ftpUploadResult] = await Promise.all([ffmpegExitPromise, ftpUploadPromise]);

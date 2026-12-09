@@ -79,6 +79,13 @@ function hasActivePipelineTransfer(): boolean {
   return Number(row?.cnt || 0) > 0;
 }
 
+function hasActiveYouTubeUpload(): boolean {
+  const row = db
+    .prepare("SELECT COUNT(*) AS cnt FROM videos WHERE status = 'uploading'")
+    .get() as { cnt: number };
+  return Number(row?.cnt || 0) > 0;
+}
+
 function isQuotaErrorFromYouTube(message: string): boolean {
   const low = message.toLowerCase();
   return (
@@ -140,6 +147,20 @@ export async function handleDownloadCompleted(videoId: number): Promise<void> {
   await triggerYouTubeUpload(videoId, { isAuto: true });
 }
 
+export async function processNextReadyToUpload(): Promise<void> {
+  if (hasActiveYouTubeUpload()) return;
+  const settings = getSettings();
+  if (isQuotaExhausted(settings)) return;
+
+  const readyVideos = listVideos()
+    .filter((v) => v.status === 'ready_to_upload' && !v.error_message && resolveEffectiveAutoUpload(v, settings))
+    .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id - b.id);
+
+  if (readyVideos.length > 0) {
+    await triggerYouTubeUpload(readyVideos[0].id, { isAuto: true });
+  }
+}
+
 export async function triggerYouTubeUpload(
   videoId: number,
   opts: { isAuto?: boolean } = {}
@@ -147,6 +168,21 @@ export async function triggerYouTubeUpload(
   const video = getVideoById(videoId);
   if (!video) {
     return { started: false, error: 'Видео не найдено.' };
+  }
+
+  if (hasActiveYouTubeUpload()) {
+    if (opts.isAuto) {
+      addLog(
+        'info',
+        'worker-upload',
+        `Видео ${video.twitch_video_id} готово и ожидает в очереди загрузки на YouTube после завершения текущей публикации.`
+      );
+      return { started: false };
+    }
+    return {
+      started: false,
+      error: 'Сейчас уже выполняется загрузка другого видео на YouTube. Дождитесь её завершения.',
+    };
   }
 
   const settings = getSettings();
@@ -237,6 +273,8 @@ export async function triggerYouTubeUpload(
           );
         }
       }
+
+      await processNextReadyToUpload();
     } catch (err) {
       const failStr = new Date().toISOString();
       const msg = err instanceof Error ? err.message : 'Ошибка загрузки на YouTube.';
@@ -265,6 +303,8 @@ export async function triggerYouTubeUpload(
          VALUES (?, ?, 'failed', 0, 0, ?, ?, ?)`
       ).run(video.id, targetChannelId, msg, nowStr, nowStr);
       addLog('error', 'worker-upload', `Сбой загрузки ${video.twitch_video_id}: ${msg}`);
+
+      await processNextReadyToUpload();
     }
   })();
 
