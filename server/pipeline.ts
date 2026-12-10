@@ -256,6 +256,7 @@ export async function triggerYouTubeUpload(
       );
 
       const freshVideo = getVideoById(video.id);
+      let shouldAdvanceSequentialQueue = false;
       if (freshVideo && resolveEffectiveAutoDelete(freshVideo, latestSettings)) {
         try {
           await deleteLocalVideoFile(video.id);
@@ -264,7 +265,7 @@ export async function triggerYouTubeUpload(
             'worker-cleanup',
             `Автоудаление: файл ${video.twitch_video_id} удалён после публикации на YouTube, место освобождено.`
           );
-          await processNextSequentialQueueItem();
+          shouldAdvanceSequentialQueue = true;
         } catch (delErr) {
           addLog(
             'warning',
@@ -275,6 +276,9 @@ export async function triggerYouTubeUpload(
       }
 
       await processNextReadyToUpload();
+      if (shouldAdvanceSequentialQueue && !hasActivePipelineTransfer()) {
+        await processNextSequentialQueueItem();
+      }
     } catch (err) {
       const failStr = new Date().toISOString();
       const msg = err instanceof Error ? err.message : 'Ошибка загрузки на YouTube.';
