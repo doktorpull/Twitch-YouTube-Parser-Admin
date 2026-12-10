@@ -1,11 +1,18 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Transform } from 'node:stream';
 import { promisify } from 'node:util';
 import { addLog, db, getSettings, getVideoById, STORAGE_DIR } from './db.ts';
 import { uploadFileToS3 } from './s3.ts';
-import { deleteFtpObject, headFtpObject, uploadFileToFtp, uploadStreamToFtp } from './ftp.ts';
+import {
+  acquireFtpTransferSlot,
+  deleteFtpObject,
+  headFtpObject,
+  isTransientFtpError,
+  uploadFileToFtp,
+  uploadStreamToFtp,
+} from './ftp.ts';
 import { resolveSafeStoragePath, sanitizeString, validateTwitchUrl } from './security.ts';
 import type {
   DiskSpaceInfo,
@@ -411,7 +418,7 @@ export async function probeTwitchVideoMetadata(sourceUrl: string): Promise<{
 }
 
 interface ActiveDownloadEntry {
-  child: ChildProcess;
+  child?: ChildProcess;
   cancelled: boolean;
   onCancel?: () => void;
 }
@@ -446,19 +453,22 @@ export function stopDownloadJob(videoId: number): Video | null {
     } catch {
       // ignore cancel hook errors
     }
-    try {
-      active.child.kill('SIGTERM');
-      setTimeout(() => {
-        if (active.child.exitCode === null && !active.child.killed) {
-          try {
-            active.child.kill('SIGKILL');
-          } catch {
-            // ignore
+    if (active.child) {
+      const child = active.child;
+      try {
+        child.kill('SIGTERM');
+        setTimeout(() => {
+          if (child.exitCode === null && !child.killed) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
           }
-        }
-      }, 1500);
-    } catch {
-      // ignore kill error
+        }, 1500);
+      } catch {
+        // ignore kill error
+      }
     }
   }
 
@@ -490,7 +500,10 @@ export function stopDownloadJob(videoId: number): Video | null {
   return getVideoById(videoId);
 }
 
-export async function checkDiskSpaceForVideo(video: Video): Promise<{
+export async function checkDiskSpaceForVideo(
+  video: Video,
+  options?: { ignoreDirectFtp?: boolean }
+): Promise<{
   ok: boolean;
   freeBytes: number;
   requiredBytes: number;
@@ -503,7 +516,8 @@ export async function checkDiskSpaceForVideo(video: Video): Promise<{
   const safetyReserveBytes = 256 * 1024 * 1024; // 256 MB buffer
   const minFloorBytes = 512 * 1024 * 1024; // 512 MB minimum when size unknown
 
-  const directFtpMode = settings.storage_backend === 'ftp' && settings.ftp_direct_stream;
+  const directFtpMode =
+    !options?.ignoreDirectFtp && settings.storage_backend === 'ftp' && settings.ftp_direct_stream;
   if (directFtpMode && (!settings.ftp_host.trim() || !settings.ftp_user.trim())) {
     throw new Error('Укажите FTP Host и FTP Username в настройках перед прямым скачиванием на FTP.');
   }
@@ -744,45 +758,15 @@ export function startRealDownloadJob(
         remote_dir: settings.ftp_remote_dir,
       };
       const remoteFileName = `${video.twitch_video_id}.mp4`;
-      let downloadEntry: ActiveDownloadEntry | null = null;
-      const ftpClientRef: { current: { close: () => void } | null } = { current: null };
-      let streamBridge: PassThrough | null = null;
 
-      try {
-        validateTwitchUrl(video.source_url);
-        const streamInfo = await resolveYtDlpStreamInfo(ytdlp, video.source_url, formatSelector);
-        const formattedHeaders = formatFfmpegHeaders(streamInfo.headers);
-        const ffmpegArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
-
-        for (const streamUrl of streamInfo.urls) {
-          if (formattedHeaders) {
-            ffmpegArgs.push('-headers', formattedHeaders);
-          }
-          ffmpegArgs.push('-i', streamUrl);
-        }
-
-        if (streamInfo.urls.length >= 2) {
-          ffmpegArgs.push('-map', '0:v:0', '-map', '1:a:0?');
-        }
-        ffmpegArgs.push('-c', 'copy');
-        if (!streamInfo.hasNonAacAudio) {
-          ffmpegArgs.push('-bsf:a', 'aac_adtstoasc');
-        }
-        ffmpegArgs.push('-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1');
-
-        const child = spawn('ffmpeg', ffmpegArgs, {
-          shell: false,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-
-        streamBridge = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
-        let transferredBytes = 0;
-        let stderrTail = '';
-
-        downloadEntry = {
-          child,
+      for (let directAttempt = 1; directAttempt <= 2; directAttempt += 1) {
+        let wakeCancelWait: (() => void) | null = null;
+        const ftpClientRef: { current: { close: () => void } | null } = { current: null };
+        let streamBridge: PassThrough | null = null;
+        const downloadEntry: ActiveDownloadEntry = {
           cancelled: false,
           onCancel: () => {
+            wakeCancelWait?.();
             streamBridge?.destroy(new Error('Cancelled by administrator'));
             try {
               ftpClientRef.current?.close();
@@ -793,158 +777,237 @@ export function startRealDownloadJob(
         };
         activeDownloadProcesses.set(video.id, downloadEntry);
 
-        child.stdout.on('data', (chunk: Buffer) => {
-          transferredBytes += chunk.length;
-        });
-        child.stderr.on('data', (chunk: Buffer) => {
-          stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000);
-        });
-        child.stdout.pipe(streamBridge);
-
-        const ffmpegExitPromise = new Promise<number>((resolve, reject) => {
-          child.on('error', (err) => {
-            streamBridge?.destroy(err);
-            reject(err);
+        let releaseFtpSlot: (() => void) | null = null;
+        try {
+          releaseFtpSlot = await acquireFtpTransferSlot({
+            isCancelled: () => downloadEntry.cancelled,
+            onRegisterCancel: (wakeUp) => {
+              wakeCancelWait = wakeUp;
+            },
           });
-          child.on('close', (code) => {
-            resolve(code ?? 1);
-          });
-        });
 
-        // Wait until ffmpeg emits its first video bytes (or exits) before opening the FTP data socket
-        await new Promise<void>((resolve) => {
-          if (!streamBridge || streamBridge.readableLength > 0 || child.exitCode !== null) {
-            resolve();
+          if (downloadEntry.cancelled) {
+            activeDownloadProcesses.delete(video.id);
             return;
           }
-          let settled = false;
-          const finishWait = () => {
-            if (settled) return;
-            settled = true;
-            streamBridge?.off('readable', finishWait);
-            child.off('close', finishWait);
-            child.off('error', finishWait);
-            resolve();
-          };
-          streamBridge.on('readable', finishWait);
-          child.on('close', finishWait);
-          child.on('error', finishWait);
-        });
 
-        if (downloadEntry.cancelled) {
+          validateTwitchUrl(video.source_url);
+          const streamInfo = await resolveYtDlpStreamInfo(ytdlp, video.source_url, formatSelector);
+          const formattedHeaders = formatFfmpegHeaders(streamInfo.headers);
+          const ffmpegArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
+
+          for (const streamUrl of streamInfo.urls) {
+            if (formattedHeaders) {
+              ffmpegArgs.push('-headers', formattedHeaders);
+            }
+            ffmpegArgs.push('-i', streamUrl);
+          }
+
+          if (streamInfo.urls.length >= 2) {
+            ffmpegArgs.push('-map', '0:v:0', '-map', '1:a:0?');
+          }
+          ffmpegArgs.push('-c', 'copy');
+          if (!streamInfo.hasNonAacAudio) {
+            ffmpegArgs.push('-bsf:a', 'aac_adtstoasc');
+          }
+          ffmpegArgs.push('-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1');
+
+          const child = spawn('ffmpeg', ffmpegArgs, {
+            shell: false,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          downloadEntry.child = child;
+
+          streamBridge = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
+          let transferredBytes = 0;
+          let stderrTail = '';
+
+          const byteCounter = new Transform({
+            transform(chunk, _encoding, callback) {
+              transferredBytes += chunk.length;
+              callback(null, chunk);
+            },
+          });
+
+          child.stderr.on('data', (chunk: Buffer) => {
+            stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000);
+          });
+          child.stdout.pipe(byteCounter).pipe(streamBridge);
+
+          const ffmpegExitPromise = new Promise<number>((resolve, reject) => {
+            child.on('error', (err) => {
+              streamBridge?.destroy(err);
+              reject(err);
+            });
+            child.on('close', (code) => {
+              resolve(code ?? 1);
+            });
+          });
+
+          // Wait until ffmpeg emits its first video bytes (or exits) before opening the FTP data socket
+          await new Promise<void>((resolve) => {
+            if (!streamBridge || streamBridge.readableLength > 0 || child.exitCode !== null) {
+              resolve();
+              return;
+            }
+            let settled = false;
+            const finishWait = () => {
+              if (settled) return;
+              settled = true;
+              streamBridge?.off('readable', finishWait);
+              child.off('close', finishWait);
+              child.off('error', finishWait);
+              resolve();
+            };
+            streamBridge.on('readable', finishWait);
+            child.on('close', finishWait);
+            child.on('error', finishWait);
+          });
+
+          if (downloadEntry.cancelled) {
+            activeDownloadProcesses.delete(video.id);
+            return;
+          }
+
+          if (transferredBytes === 0 && child.exitCode !== null) {
+            const exitCode = await ffmpegExitPromise;
+            activeDownloadProcesses.delete(video.id);
+            const errText = (stderrTail.trim() || `ffmpeg завершился с кодом ${exitCode} без видеоданных`).slice(-600);
+            throw new Error(errText);
+          }
+
+          const ftpUploadPromise = uploadStreamToFtp(ftpCfg, streamBridge, remoteFileName, {
+            slotAlreadyAcquired: true,
+            onClientReady: (client) => {
+              ftpClientRef.current = client;
+            },
+          }).catch((ftpErr) => {
+            // Abort ffmpeg immediately if FTP connection drops
+            if (!downloadEntry.cancelled && child.exitCode === null && !child.killed) {
+              try {
+                child.kill('SIGTERM');
+              } catch {
+                // ignore
+              }
+            }
+            throw ftpErr;
+          });
+
+          const [ffmpegExitCode, ftpUploadResult] = await Promise.all([ffmpegExitPromise, ftpUploadPromise]);
           activeDownloadProcesses.delete(video.id);
-          return;
-        }
 
-        if (transferredBytes === 0 && child.exitCode !== null) {
-          const exitCode = await ffmpegExitPromise;
-          activeDownloadProcesses.delete(video.id);
-          const errText = (stderrTail.trim() || `ffmpeg завершился с кодом ${exitCode} без видеоданных`).slice(-600);
-          throw new Error(errText);
-        }
+          if (downloadEntry.cancelled) {
+            await deleteFtpObject(ftpCfg, remoteFileName);
+            return;
+          }
 
-        const ftpUploadPromise = uploadStreamToFtp(ftpCfg, streamBridge, remoteFileName, {
-          onClientReady: (client) => {
-            ftpClientRef.current = client;
-          },
-        }).catch((ftpErr) => {
-          // Abort ffmpeg immediately if FTP connection drops
-          if (!downloadEntry?.cancelled && child.exitCode === null && !child.killed) {
-            try {
-              child.kill('SIGTERM');
-            } catch {
-              // ignore
+          if (ffmpegExitCode !== 0) {
+            await deleteFtpObject(ftpCfg, remoteFileName);
+            const errText = (stderrTail.trim() || `ffmpeg завершился с кодом ${ffmpegExitCode}`).slice(-600);
+            throw new Error(errText);
+          }
+
+          let finalSize = ftpUploadResult.sizeBytes ?? transferredBytes;
+          if (!ftpUploadResult.sizeBytes) {
+            const head = await headFtpObject(ftpCfg, remoteFileName);
+            if (head.exists && head.sizeBytes > 0) {
+              finalSize = head.sizeBytes;
             }
           }
-          throw ftpErr;
-        });
 
-        const [ffmpegExitCode, ftpUploadResult] = await Promise.all([ffmpegExitPromise, ftpUploadPromise]);
-        activeDownloadProcesses.delete(video.id);
-
-        if (downloadEntry.cancelled) {
-          await deleteFtpObject(ftpCfg, remoteFileName);
-          return;
-        }
-
-        if (ffmpegExitCode !== 0) {
-          await deleteFtpObject(ftpCfg, remoteFileName);
-          const errText = (stderrTail.trim() || `ffmpeg завершился с кодом ${ffmpegExitCode}`).slice(-600);
-          throw new Error(errText);
-        }
-
-        let finalSize = ftpUploadResult.sizeBytes ?? transferredBytes;
-        if (!ftpUploadResult.sizeBytes) {
-          const head = await headFtpObject(ftpCfg, remoteFileName);
-          if (head.exists && head.sizeBytes > 0) {
-            finalSize = head.sizeBytes;
+          if (finalSize < 1024) {
+            await deleteFtpObject(ftpCfg, remoteFileName);
+            throw new Error(`Поток на FTP завершился с некорректным размером (${finalSize} Б).`);
           }
-        }
 
-        if (finalSize < 1024) {
-          await deleteFtpObject(ftpCfg, remoteFileName);
-          throw new Error(`Поток на FTP завершился с некорректным размером (${finalSize} Б).`);
-        }
+          const latestSettings = getSettings();
+          const finishedAt = new Date();
+          const expiresAt = new Date(finishedAt.getTime() + latestSettings.retention_days * 86_400_000).toISOString();
+          const nextStatus = aiEnabled ? 'downloaded' : 'ready_to_upload';
+          const nextDuration = video.duration_seconds > 0 ? video.duration_seconds : streamInfo.durationSeconds || 0;
 
-        const latestSettings = getSettings();
-        const finishedAt = new Date();
-        const expiresAt = new Date(finishedAt.getTime() + latestSettings.retention_days * 86_400_000).toISOString();
-        const nextStatus = aiEnabled ? 'downloaded' : 'ready_to_upload';
-        const nextDuration = video.duration_seconds > 0 ? video.duration_seconds : streamInfo.durationSeconds || 0;
+          db.prepare(
+            `UPDATE videos
+             SET status = ?, local_path = ?, storage_driver = 'ftp', file_size_bytes = ?, video_resolution = ?, duration_seconds = ?,
+                 local_file_status = 'present', downloaded_at = ?, retention_expires_at = ?,
+                 error_message = NULL, updated_at = ?
+             WHERE id = ?`
+          ).run(
+            nextStatus,
+            remoteFileName,
+            finalSize,
+            streamInfo.summaryLabel,
+            nextDuration,
+            finishedAt.toISOString(),
+            expiresAt,
+            finishedAt.toISOString(),
+            video.id
+          );
 
-        db.prepare(
-          `UPDATE videos
-           SET status = ?, local_path = ?, storage_driver = 'ftp', file_size_bytes = ?, video_resolution = ?, duration_seconds = ?,
-               local_file_status = 'present', downloaded_at = ?, retention_expires_at = ?,
-               error_message = NULL, updated_at = ?
-           WHERE id = ?`
-        ).run(
-          nextStatus,
-          remoteFileName,
-          finalSize,
-          streamInfo.summaryLabel,
-          nextDuration,
-          finishedAt.toISOString(),
-          expiresAt,
-          finishedAt.toISOString(),
-          video.id
-        );
+          db.prepare(
+            'INSERT OR IGNORE INTO download_archive (twitch_video_id, source_url, recorded_at) VALUES (?, ?, ?)'
+          ).run(video.twitch_video_id, video.source_url, finishedAt.toISOString());
 
-        db.prepare(
-          'INSERT OR IGNORE INTO download_archive (twitch_video_id, source_url, recorded_at) VALUES (?, ?, ?)'
-        ).run(video.twitch_video_id, video.source_url, finishedAt.toISOString());
+          addLog(
+            'info',
+            'worker-download',
+            `Файл ${remoteFileName} скачан напрямую на FTP (${latestSettings.ftp_host}) без использования диска VPS (${(finalSize / (1024 * 1024)).toFixed(1)} МБ${streamInfo.summaryLabel ? `, ${streamInfo.summaryLabel}` : ''}).`
+          );
 
-        addLog(
-          'info',
-          'worker-download',
-          `Файл ${remoteFileName} скачан напрямую на FTP (${latestSettings.ftp_host}) без использования диска VPS (${(finalSize / (1024 * 1024)).toFixed(1)} МБ${streamInfo.summaryLabel ? `, ${streamInfo.summaryLabel}` : ''}).`
-        );
-
-        if (nextStatus === 'ready_to_upload' && onReadyToUpload) {
-          onReadyToUpload(video.id);
-        }
-        return;
-      } catch (err) {
-        activeDownloadProcesses.delete(video.id);
-        streamBridge?.destroy();
-        try {
-          ftpClientRef.current?.close();
-        } catch {
-          // ignore
-        }
-        await deleteFtpObject(ftpCfg, remoteFileName).catch(() => {});
-
-        if (downloadEntry?.cancelled) {
+          if (nextStatus === 'ready_to_upload' && onReadyToUpload) {
+            onReadyToUpload(video.id);
+          }
           return;
+        } catch (err) {
+          activeDownloadProcesses.delete(video.id);
+          streamBridge?.destroy();
+          try {
+            ftpClientRef.current?.close();
+          } catch {
+            // ignore
+          }
+          releaseFtpSlot?.();
+          releaseFtpSlot = null;
+
+          await deleteFtpObject(ftpCfg, remoteFileName).catch(() => {});
+
+          if (downloadEntry.cancelled) {
+            return;
+          }
+
+          const msg = err instanceof Error ? err.message : 'Сбой потокового скачивания на FTP.';
+          if (isTransientFtpError(err)) {
+            const diskCheck = await checkDiskSpaceForVideo(video, { ignoreDirectFtp: true }).catch(() => null);
+            if (diskCheck?.ok) {
+              addLog(
+                'warning',
+                'worker-download',
+                `Прямой FTP-поток для ${video.twitch_video_id} прервался (${msg}). Автоматическое переключение на буферный режим через диск с докачкой на FTP.`
+              );
+              directFtpMode = false;
+              break;
+            }
+            if (directAttempt < 2) {
+              addLog(
+                'warning',
+                'worker-download',
+                `Прямой FTP-поток для ${video.twitch_video_id} прервался (${msg}). Повторная попытка #${directAttempt + 1}...`
+              );
+              await new Promise((r) => setTimeout(r, 4_000));
+              continue;
+            }
+          }
+
+          db.prepare(`UPDATE videos SET status = 'error', error_message = ?, updated_at = ? WHERE id = ?`).run(
+            msg.slice(-600),
+            new Date().toISOString(),
+            video.id
+          );
+          addLog('error', 'worker-download', `Ошибка прямого FTP-скачивания ${video.twitch_video_id}: ${msg}`);
+          return;
+        } finally {
+          releaseFtpSlot?.();
         }
-        const msg = err instanceof Error ? err.message : 'Сбой потокового скачивания на FTP.';
-        db.prepare(`UPDATE videos SET status = 'error', error_message = ?, updated_at = ? WHERE id = ?`).run(
-          msg.slice(-600),
-          new Date().toISOString(),
-          video.id
-        );
-        addLog('error', 'worker-download', `Ошибка прямого FTP-скачивания ${video.twitch_video_id}: ${msg}`);
-        return;
       }
     }
 
@@ -1235,7 +1298,16 @@ export function startRealDownloadJob(
               remote_dir: latestSettings.ftp_remote_dir,
             },
             finalFullPath,
-            ftpRemoteName
+            ftpRemoteName,
+            {
+              onRetry: (attempt, uploadedBytes, errorMessage) => {
+                addLog(
+                  'warning',
+                  'worker-download',
+                  `${video.twitch_video_id}: сбой FTP-выгрузки (${errorMessage}) после ${(uploadedBytes / (1024 * 1024)).toFixed(1)} МБ — автодокачка #${attempt}...`
+                );
+              },
+            }
           );
           try {
             fs.unlinkSync(finalFullPath);
